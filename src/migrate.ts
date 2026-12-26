@@ -22,7 +22,7 @@ export async function migrate(db: Db, log: (s: string) => void = () => {}) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const url = process.env.DATABASE_URL;
-  if (!url) { console.error('Не задан DATABASE_URL'); process.exit(1); }
+  if (!url || !/^postgres(ql)?:\/\//.test(url) || !URL.canParse(url)) { console.error('DATABASE_URL не задан или записан неверно: строка должна начинаться с postgresql://'); process.exit(1); }
   const db = new Db({ url, ssl: (process.env.DATABASE_SSL as any) || 'require', ca: process.env.DATABASE_CA || undefined, max: 2 });
   await migrate(db, console.log);
   console.log('База данных готова');

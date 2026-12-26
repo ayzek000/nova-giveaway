@@ -3,7 +3,9 @@ import { z } from 'zod';
 const bool = z.enum(['true', 'false']).transform((v) => v === 'true');
 const schema = z.object({
   BOT_TOKEN: z.string().regex(/^\d+:[\w-]{30,}$/, 'неверный формат токена бота'),
-  DATABASE_URL: z.string().min(1),
+  DATABASE_URL: z.string().refine((s) => /^postgres(ql)?:\/\//.test(s) && URL.canParse(s),
+    'строка должна начинаться с postgresql:// (проверьте, что название DATABASE_URL= не вписано дважды, а особые символы в пароле закодированы: $ это %24)')
+    .refine((s) => !/\[?YOUR-PASSWORD\]?/.test(s), 'вместо [YOUR-PASSWORD] нужен пароль базы'),
   /** off: локальная БД; require: шифрование; verify: шифрование и проверка сертификата (нужен DATABASE_CA) */
   DATABASE_SSL: z.enum(['off', 'require', 'verify']).default('require'),
   DATABASE_CA: z.string().optional(),
