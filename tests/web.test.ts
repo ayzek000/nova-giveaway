@@ -9,7 +9,8 @@ const close = async () => { await app?.close(); await h?.db.close(); };
 beforeEach(async () => { await close(); h = await setup(); app = (await createServer(cfg, h.db, h.bot, h.log)) as any; });
 afterAll(close);
 
-const form = (o: Record<string, string>) => ({ payload: new URLSearchParams(o).toString(), headers: { 'content-type': 'application/x-www-form-urlencoded' } });
+type Form = Record<string, string | string[]>;
+const form = (o: Form) => ({ payload: new URLSearchParams(Object.entries(o).flatMap(([k, v]) => [v].flat().map((x) => [k, x]))).toString(), headers: { 'content-type': 'application/x-www-form-urlencoded' } });
 /** Вход по-настоящему: команда /admin в боте, ссылка, кнопка. */
 async function signIn(id: number) {
   await h.bot.handleUpdate(h.msg(id, '/admin'));
@@ -18,7 +19,7 @@ async function signIn(id: number) {
   const r = await app.inject({ method: 'POST', url: '/login', ...form({ token }) });
   const cookies = { sid: r.cookies.find((c) => c.name === 'sid')!.value };
   const csrf = (await app.inject({ url: '/', cookies })).body.match(/name="_csrf" value="([^"]+)"/)![1]!;
-  return { token, cookies, csrf, post: (url: string, o: Record<string, string> = {}) => app.inject({ method: 'POST', url, cookies, ...form({ _csrf: csrf, ...o }) }) };
+  return { token, cookies, csrf, post: (url: string, o: Form = {}) => app.inject({ method: 'POST', url, cookies, ...form({ _csrf: csrf, ...o }) }) };
 }
 
 test('вход: без сессии нельзя, ссылка одноразовая, посторонний ссылку не получает', async () => {
@@ -47,10 +48,11 @@ test('CSRF и права администратора', async () => {
 
 test('полный цикл розыгрыша через панель', async () => {
   const s = await signIn(OWNER);
-  const f: Record<string, string> = { title: 'Новый <b>год</b>', description: 'd', rules: '', banner: '', starts_at: '2020-01-01T10:00', ends_at: '2099-01-01T10:00', channels: '@novadonat', prizes: 'Premium | год\nЗвёзды', base_tickets: '1', tickets_per_referral: '1', one_prize_per_user: 'on', referral_new_users_only: 'on' };
+  const f: Form = { title: 'Новый <b>год</b>', description: 'd', rules: '', banner: '', starts_at: '2020-01-01T10:00', ends_at: '2099-01-01T10:00', channel: '@novadonat', prize_title: ['Premium', '', 'Звёзды'], prize_desc: ['год', '', ''], base_tickets: '1', tickets_per_referral: '1', one_prize_per_user: 'on', referral_new_users_only: 'on' };
   const bad = await s.post('/giveaways', { ...f, ends_at: '2019-01-01T10:00' });
   expect(bad.statusCode).toBe(400);
-  expect(bad.body).toContain('Premium | год'); // введённое не потерялось
+  expect(bad.body).toMatch(/value="Premium"[\s\S]*value="год"[\s\S]*value="Звёзды"/); // введённое не потерялось
+  expect((await s.post('/giveaways', { ...f, prize_title: ['', 'B'], prize_desc: ['только пояснение', ''] })).body).toContain('укажите сам приз');
   const url = (await s.post('/giveaways', f)).headers.location as string;
   const id = Number(url.split('/')[2]);
   expect((await h.db.one(`select starts_at from giveaways where id=$1`, [id]))!.starts_at.toISOString()).toBe('2020-01-01T05:00:00.000Z'); // Ташкент, UTC+5
@@ -58,7 +60,7 @@ test('полный цикл розыгрыша через панель', async (
   expect(await page()).toContain('Новый &lt;b&gt;год&lt;/b&gt;');
   await s.post(url + '/action', { action: 'launch' });
   await h.join(1, id); await h.join(2, id);
-  await s.post(url, { ...f, title: 'Другое', prizes: 'Подмена', channels: '' }); // призы идущего розыгрыша не меняются
+  await s.post(url, { ...f, title: 'Другое', prize_title: 'Подмена', channel: '' }); // призы идущего розыгрыша не меняются
   expect((await h.db.rows('select title from prizes order by place')).map((p) => p.title)).toEqual(['Premium', 'Звёзды']);
   await s.post(url + '/action', { action: 'finish' }); // без подтверждения
   expect((await h.db.one('select status from giveaways'))!.status).toBe('active');

@@ -12,6 +12,7 @@ import { safeHandle } from '../bot/bot.js';
 import { getSession, login, logout } from '../domain/admins.js';
 import { can, UserError, type Admin, type Permission } from '../domain/types.js';
 import { html, layout, type Raw } from './html.js';
+import { CLIENT_JS } from './client.js';
 import { pages } from './pages.js';
 
 declare module 'fastify' { interface FastifyRequest { admin: Admin & { csrf: string } } }
@@ -41,7 +42,7 @@ export async function createServer(cfg: Config, db: Db, bot: Bot, log: Logger) {
 
   app.addHook('onSend', async (_req, reply) => {
     reply.headers({
-      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+      'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
       'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'cache-control': 'no-store',
       ...(secure ? { 'strict-transport-security': 'max-age=31536000' } : {}),
     });
@@ -50,6 +51,8 @@ export async function createServer(cfg: Config, db: Db, bot: Bot, log: Logger) {
   app.get('/health', async (_req, reply) => {
     try { await db.query('select 1'); return { ok: true }; } catch { return reply.code(503).send({ ok: false }); }
   });
+
+  app.get('/panel.js', async (_req, reply) => reply.type('text/javascript; charset=utf-8').send(CLIENT_JS));
 
   // ─── Telegram webhook: подлинность по секрету, повтор по update_id ───
   app.post('/webhook', async (req, reply) => {

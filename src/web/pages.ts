@@ -10,7 +10,7 @@ import { getSettings, saveSettings, SETTINGS, type Settings } from '../domain/se
 import { getChannels } from '../domain/subscriptions.js';
 import { can, PERMISSIONS, UserError, type Giveaway } from '../domain/types.js';
 import { displayName, fmtDate } from '../util.js';
-import { html, type Raw } from './html.js';
+import { html, type Raw, type V } from './html.js';
 import type { Ctx } from './server.js';
 
 const G_STATUS: Record<string, [string, string]> = { draft: ['Черновик', ''], scheduled: ['Запланирован', 'warn'], active: ['Активен', 'ok'], finished: ['Завершён', ''], cancelled: ['Отменён', 'bad'] };
@@ -74,28 +74,39 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
 
   const parseForm = (b: Record<string, unknown>): GiveawayInput => ({
     title: one(b.title), description: one(b.description).replace(/\r/g, ''), rules: one(b.rules).replace(/\r/g, ''), banner: one(b.banner).trim() || null,
-    starts_at: one(b.starts_at).slice(0, 16), ends_at: one(b.ends_at).slice(0, 16), channels: one(b.channels).split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
-    prizes: one(b.prizes).split('\n').map((l) => l.trim()).filter(Boolean).map((l) => { const [t, ...d] = l.split('|'); return { title: t!.trim(), description: d.join('|').trim() }; }),
+    starts_at: one(b.starts_at).slice(0, 16), ends_at: one(b.ends_at).slice(0, 16), channels: many(b.channel).map((s) => s.trim()).filter(Boolean),
+    prizes: many(b.prize_title).map((t, i) => ({ title: t.trim(), description: (many(b.prize_desc)[i] ?? '').trim() })).filter((p) => p.title || p.description),
     base_tickets: Number(one(b.base_tickets) || 1), tickets_per_referral: Number(one(b.tickets_per_referral) || 1),
     one_prize_per_user: one(b.one_prize_per_user) === 'on', referral_new_users_only: one(b.referral_new_users_only) === 'on',
   });
   const form = (req: FastifyRequest, id: number | null, i: GiveawayInput, active: boolean) => html`<div class="top"><h1>${id ? 'Изменить розыгрыш' : 'Новый розыгрыш'}</h1></div>
     ${active ? html`<div class="flash">Розыгрыш идёт. Призы, канал и правила начисления билетов менять нельзя: участники вступали на этих условиях.</div>` : ''}
-    <form class="card" method="post" enctype="multipart/form-data" action="${id ? `/giveaways/${id}` : '/giveaways'}">${csrf(req)}
-    <label>Название<small>Заголовок, который участники видят в меню бота, в уведомлениях и в посте с итогами. До 200 символов. Пример: «Новогодний розыгрыш Nova Donat».</small><input name="title" required maxlength="200" value="${i.title}"></label>
-    <label>Описание<small>Расскажите, что разыгрывается и для кого. Показывается в разделе «Текущий розыгрыш» над списком призов, сами призы повторять не нужно. До 2500 символов; если добавляете баннер, лучше до 500, иначе картинка может не поместиться вместе с текстом. Можно оставить пустым.</small><textarea name="description" maxlength="2500">${i.description}</textarea></label>
-    <div class="two"><label>Начало<small>Когда бот начнёт принимать участников. Если время уже прошло, розыгрыш стартует сразу после кнопки «Запустить»; если в будущем, начнётся сам. Часовой пояс: ${tz}.</small><input type="datetime-local" name="starts_at" required value="${i.starts_at}" ${active ? 'readonly' : ''}></label>
-    <label>Окончание<small>В это время бот сам прекратит регистрацию и начисление билетов. Победителей вы выбираете после этого вручную. Во время розыгрыша дату можно перенести. Часовой пояс: ${tz}.</small><input type="datetime-local" name="ends_at" required value="${i.ends_at}"></label></div>
-    ${active ? '' : html`<label>Обязательный канал<small>На него участник обязан подписаться, иначе билеты не начисляются. Подойдёт @username, ссылка t.me или числовой ID закрытого канала (начинается с -100). Если каналов несколько, пишите каждый с новой строки: подписаться нужно будет на все, а итоги выйдут в первом. Заранее сделайте бота администратором каждого канала, а в первом дайте право публиковать сообщения.</small><textarea name="channels" style="min-height:60px">${i.channels.join('\n')}</textarea></label>
-    <label>Призы<small>Одна строка — одно призовое место: первая строка для 1-го места, вторая для 2-го и так далее. Сколько строк, столько будет победителей. После знака | можно добавить пояснение. Одинаковые призы пишите отдельными строками. После запуска список изменить нельзя.</small><textarea name="prizes" placeholder="Telegram Premium на год | активация в течение суток">${i.prizes.map((p) => p.title + (p.description ? ' | ' + p.description : '')).join('\n')}</textarea></label>`}
-    <label>Правила участия<small>Ваши дополнительные условия: как и когда выдаются призы, кто не может участвовать, за что исключают. Участник видит их по кнопке «Правила». Пункты о билетах, подписке и случайном выборе бот допишет сам. До 3500 символов, можно оставить пустым.</small><textarea name="rules" maxlength="3500">${i.rules}</textarea></label>
-    <div class="two"><label>Баннер: файл<small>Картинка, которую увидит участник, когда откроет розыгрыш. JPG или PNG до 10 МБ, лучше горизонтальная. После сохранения бот пришлёт её вам в Telegram для проверки. Необязательно.</small><input type="file" name="file" accept="image/jpeg,image/png"></label>
-    <label>Баннер: ссылка<small>${i.banner && !i.banner.startsWith('http') ? 'Баннер уже загружен файлом, поэтому в поле его код. Не меняйте его, если картинка подходит; очистите поле, чтобы убрать баннер.' : 'Другой способ: прямой адрес картинки в интернете, начинается с https://. Если выбран файл, используется он.'}</small><input name="banner" value="${i.banner ?? ''}"></label></div>
-    ${active ? '' : html`<div class="two"><label>Билетов за участие<small>Сколько билетов человек получает за подписку на канал. Обычно 1. Если поставить 0, выиграть смогут только те, кто пригласил друзей.</small><input type="number" name="base_tickets" min="0" max="1000" value="${i.base_tickets}"></label>
-    <label>Билетов за каждого подтверждённого друга<small>Начисляется, когда друг запустил бота по ссылке и подписался. Пример: при 1 и 1 участник с 10 друзьями имеет 11 билетов, и его шанс в 11 раз выше, чем у участника с одним билетом.</small><input type="number" name="tickets_per_referral" min="0" max="1000" value="${i.tickets_per_referral}"></label></div>
-    <label class="chk"><input type="checkbox" name="one_prize_per_user" ${i.one_prize_per_user ? 'checked' : ''}><span>Не больше одного приза на участника<small>Включено: победитель выбывает из выбора на остальные места, призы получат разные люди. Выключено: человек с большим числом билетов может выиграть несколько призов.</small></span></label>
-    <label class="chk"><input type="checkbox" name="referral_new_users_only" ${i.referral_new_users_only ? 'checked' : ''}><span>Засчитывать только тех, кто раньше не участвовал в розыгрышах бота<small>Включено: билет даётся только за новых людей, это защищает от взаимных приглашений между старыми участниками. Выключено: засчитывается любой приглашённый, один раз за розыгрыш. Старые участники могут участвовать сами в обоих случаях.</small></span></label>`}
-    <p class="mut">${active ? 'Изменения сразу увидят участники.' : 'Сохранение ничего не запускает: проверьте данные на следующей странице и нажмите «Запустить».'}</p>
+    <form method="post" enctype="multipart/form-data" action="${id ? `/giveaways/${id}` : '/giveaways'}">${csrf(req)}
+    <div class="card"><h2>1. О розыгрыше</h2>
+    <label>Название<small>Участники видят его в меню бота, в уведомлениях и в посте с итогами.</small><input name="title" required maxlength="200" value="${i.title}" placeholder="Новогодний розыгрыш Nova Donat"></label>
+    <label>Описание<small>Пара предложений о розыгрыше. Призы здесь перечислять не нужно. Можно оставить пустым.</small><textarea name="description" maxlength="2500">${i.description}</textarea></label></div>
+    <div class="card"><h2>2. Сроки</h2>
+    <div class="two"><label>Начало<small>Если время уже наступило, розыгрыш начнётся сразу после запуска.</small><input type="datetime-local" name="starts_at" required value="${i.starts_at}" ${active ? 'readonly' : ''}></label>
+    <label>Окончание<small>Бот сам остановит приём. Победителей вы выберете потом кнопкой.</small><input type="datetime-local" name="ends_at" required value="${i.ends_at}"></label></div>
+    <div class="row" hidden><span class="mut">Длительность:</span>${[3, 7, 14, 30].map((d) => html`<button type="button" class="sec small" data-days="${d}">${d} ${d === 3 ? 'дня' : 'дней'}</button>`)}</div>
+    <p class="mut note">Время указано по часовому поясу ${tz}.</p></div>
+    ${active ? '' : html`<div class="card" data-list><h2>3. Канал для подписки</h2>
+    <p class="mut">Без подписки билеты не начисляются. Сначала сделайте бота администратором канала. Итоги выйдут в первом канале из списка.</p>
+    ${(i.channels.length ? i.channels : ['']).map((c) => html`<div class="item one"><input name="channel" data-label="Канал" aria-label="Канал" value="${c}" placeholder="@novadonat или ссылка t.me"><button type="button" class="sec small" data-del data-js hidden title="Убрать" aria-label="Убрать канал">✕</button></div>`)}
+    <button type="button" class="sec" data-add data-js hidden>+ Добавить ещё канал</button></div>
+    <div class="card" data-list><h2>4. Призы</h2>
+    <p class="mut">Одна строка — один победитель. Если одинаковых призов несколько, добавьте строку для каждого.</p>
+    ${(i.prizes.length ? i.prizes : [{ title: '', description: '' }]).map((p, n) => html`<div class="item prize"><span class="num">${n + 1}</span><input name="prize_title" data-label="Приз, место" aria-label="Приз, место ${n + 1}" value="${p.title}" maxlength="200" placeholder="Приз, например Telegram Premium на год"><input name="prize_desc" data-label="Пояснение, место" aria-label="Пояснение, место ${n + 1}" value="${p.description}" maxlength="300" placeholder="Пояснение, необязательно"><span class="btns"><button type="button" class="sec small" data-up data-js hidden title="Поднять выше" aria-label="Поднять выше">↑</button><button type="button" class="sec small" data-del data-js hidden title="Убрать" aria-label="Убрать приз">✕</button></span></div>`)}
+    <div class="row"><button type="button" data-add data-js hidden>+ Добавить приз</button><span class="mut count" aria-live="polite"></span></div></div>`}
+    <details class="card"><summary>Дополнительно: картинка, правила${active ? '' : ', билеты'}. Можно не менять</summary><br>
+    <label>Картинка<small>JPG или PNG до 10 МБ. После сохранения бот пришлёт её вам в Telegram.${i.banner ? ' Сейчас картинка есть, новый файл её заменит.' : ''}</small><input type="file" name="file" accept="image/jpeg,image/png"></label><input type="hidden" name="banner" value="${i.banner ?? ''}">
+    ${i.banner ? html`<label class="chk"><input type="checkbox" name="remove_banner"><span>Убрать картинку</span></label>` : ''}
+    <label>Ваши правила<small>Например, как и когда выдаются призы. О билетах, подписке и случайном выборе бот напишет сам.</small><textarea name="rules" maxlength="3500">${i.rules}</textarea></label>
+    ${active ? '' : html`<div class="two"><label>Билетов за участие<small>За подписку на канал. Обычно 1.</small><input type="number" name="base_tickets" min="0" max="1000" required value="${i.base_tickets}"></label>
+    <label>Билетов за каждого друга<small>Когда друг подписался. При 1 и 1 участник с 10 друзьями имеет 11 билетов.</small><input type="number" name="tickets_per_referral" min="0" max="1000" required value="${i.tickets_per_referral}"></label></div>
+    <label class="chk"><input type="checkbox" name="one_prize_per_user" ${i.one_prize_per_user ? 'checked' : ''}><span>Один человек — один приз<small>Если выключить, участник с большим числом билетов может выиграть несколько призов.</small></span></label>
+    <label class="chk"><input type="checkbox" name="referral_new_users_only" ${i.referral_new_users_only ? 'checked' : ''}><span>Билеты только за новых людей<small>Друзья, которые уже участвовали в прошлых розыгрышах, не засчитываются. Защищает от взаимных приглашений.</small></span></label>`}</details>
+    <p class="mut">${active ? 'Изменения сразу увидят участники.' : 'Сохранение ничего не запускает: на следующей странице вы всё проверите и нажмёте «Запустить».'}</p>
     <div class="row"><button>Сохранить</button><a class="btn sec" href="${id ? `/giveaways/${id}` : '/giveaways'}">Отмена</a></div></form>`;
 
   app.get('/giveaways/new', async (req, reply) => {
@@ -108,12 +119,13 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
     const g = await getGiveaway(db, paramId(req));
     if (!g) throw new UserError('Розыгрыш не найден');
     const ch = await getChannels(db, g.id);
-    return view(req, reply, 'Изменить розыгрыш', form(req, g.id, { ...g, starts_at: local(g.starts_at), ends_at: local(g.ends_at), channels: ch.map((c) => String(c.chat_id)), prizes: await getPrizes(db, g.id) }, g.status === 'active'));
+    return view(req, reply, 'Изменить розыгрыш', form(req, g.id, { ...g, starts_at: local(g.starts_at), ends_at: local(g.ends_at), channels: ch.map((c) => /^https:\/\/t\.me\/[A-Za-z]\w{3,}$/.test(c.url) ? '@' + c.url.slice(13) : String(c.chat_id)), prizes: await getPrizes(db, g.id) }, g.status === 'active'));
   });
   const save = async (req: FastifyRequest, reply: any, id: number | null) => {
     need(req, 'giveaways');
     const b = body(req);
     const input = parseForm(b);
+    if (one(b.remove_banner) === 'on') input.banner = null;
     try {
       if (Buffer.isBuffer(b.file) && b.file.length) {
         const png = b.file.subarray(0, 4).toString('hex') === '89504e47', jpg = b.file.subarray(0, 3).toString('hex') === 'ffd8ff';
@@ -149,11 +161,23 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
     const confirmAct = (action: string, label: string, warn: string) => html`<details><summary>${label}</summary><form method="post" action="/giveaways/${id}/action">${csrf(req)}<input type="hidden" name="action" value="${action}"><label class="chk"><input type="checkbox" name="confirm" value="yes" required><span>${warn}</span></label><button class="bad">${label}</button></form></details>`;
     const mg = can(req.admin, 'giveaways'), dr = can(req.admin, 'draw');
     const completed = draws.some((d) => d.status === 'completed');
+    const missing = [...(channels.length ? [] : ['канал']), ...(prizes.length ? [] : ['призы']), ...(g.ends_at > new Date() ? [] : ['дату окончания в будущем'])];
+    const step = (title: string, text: V, button: V = '') => html`<div class="card next"><div><h2>${title}</h2><p>${text}</p></div>${button}</div>`;
+    const next = g.status === 'draft' ? (missing.length
+        ? step('Осталось заполнить', `Перед запуском укажите: ${missing.join(', ')}.`, mg ? html`<a class="btn" href="/giveaways/${id}/edit">Заполнить</a>` : '')
+        : step('Всё готово к запуску', 'Проверьте условия и призы ниже: после запуска изменить призы, канал и билеты будет нельзя.', mg ? act('launch', 'Запустить') : ''))
+      : g.status === 'scheduled' ? step('Ждём начала', `Розыгрыш начнётся сам ${date(g.starts_at)}.`)
+      : g.status === 'active' && g.is_paused ? step('Приостановлен', 'Новые участники и билеты не принимаются. Накопленные билеты сохраняются, дата окончания не сдвигается.')
+      : g.status === 'active' ? step('Розыгрыш идёт', `Приём закончится сам ${date(g.ends_at)}. После этого здесь появится кнопка выбора победителей.`)
+      : g.status === 'finished' && !running && !completed ? step('Выберите победителей', 'Приём закончен. Проверьте отмеченных участников, если они есть, затем нажмите кнопку в блоке «Победители».')
+      : g.status === 'finished' && completed && !running && !g.results_published_at ? step('Опубликуйте итоги', 'Победители выбраны, но участники о них ещё не знают. Проверьте список и нажмите «Опубликовать итоги».')
+      : '';
     return view(req, reply, g.title, html`<div class="top"><div><h1>${g.title}</h1>${gBadge(g)} <span class="mut">${date(g.starts_at)} — ${date(g.finished_at ?? g.ends_at)}</span></div>
       <div class="row">${mg && ['draft', 'scheduled', 'active'].includes(g.status) ? html`<a class="btn sec" href="/giveaways/${id}/edit">Изменить</a>` : ''}
-      ${mg && g.status === 'draft' ? act('launch', 'Запустить') : ''}${mg && g.status === 'scheduled' ? act('unschedule', 'Вернуть в черновик', 'sec') : ''}
+      ${mg && g.status === 'scheduled' ? act('unschedule', 'Вернуть в черновик', 'sec') : ''}
       ${mg && g.status === 'active' ? (g.is_paused ? act('resume', 'Возобновить') : act('pause', 'Приостановить', 'sec')) : ''}</div></div>
-      <div class="tiles">${tile('Зарегистрировано', s.total, 'Все, кто открыл этот розыгрыш в боте')}${tile('Участвуют', s.active, 'Подписаны, их билеты действуют')}${tile('Не подписались', s.pending, 'Открыли бота, но подписку не подтвердили; билетов нет')}${tile('Отписались', s.inactive, 'Ушли из канала; билеты вернутся, если подпишутся до конца')}${tile('Ограничены', s.moderated, 'Ограничены или дисквалифицированы администратором')}${tile('Приглашений', s.refs, 'Приглашённые друзья, которые сейчас подписаны')}${tile('Билетов в игре', s.tickets, 'Из них случайно выбираются победители')}</div>
+      ${next}
+      ${['draft', 'scheduled'].includes(g.status) ? '' : html`<div class="tiles">${tile('Зарегистрировано', s.total, 'Все, кто открыл этот розыгрыш в боте')}${tile('Участвуют', s.active, 'Подписаны, их билеты действуют')}${tile('Не подписались', s.pending, 'Открыли бота, но подписку не подтвердили; билетов нет')}${tile('Отписались', s.inactive, 'Ушли из канала; билеты вернутся, если подпишутся до конца')}${tile('Ограничены', s.moderated, 'Ограничены или дисквалифицированы администратором')}${tile('Приглашений', s.refs, 'Приглашённые друзья, которые сейчас подписаны')}${tile('Билетов в игре', s.tickets, 'Из них случайно выбираются победители')}</div>`}
       ${g.status === 'finished' ? html`<div class="card"><h2>Победители</h2>
         ${running ? html`<p>Идёт перепроверка подписок: ${num(checked)} из ${num(s.active)}. Страница обновляется сама.</p>` : ''}
         ${winners.length ? html`<div class="scroll"><table><tr><th>Место</th><th>Победитель</th><th>Приз</th><th class="n">Билетов</th></tr>
@@ -299,7 +323,7 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
     const act = (id: number, a: string, label: string, cls = '') => html`<form method="post" action="/broadcasts/${id}/${a}">${csrf(req)}<button class="${cls}">${label}</button></form>`;
     return view(req, reply, 'Рассылки', html`<div class="top"><h1>Рассылки</h1></div>
       <form class="card" method="post" action="/broadcasts">${csrf(req)}<h2>Новая рассылка</h2><label>Получатели<small>Все, кто запускал бота, либо только участники выбранного розыгрыша, подтвердившие подписку. Те, кто заблокировал бота, пропускаются.</small><select name="giveaway_id"><option value="">Все пользователи бота</option>${gs.map((g) => html`<option value="${g.id}">Участники: ${g.title}</option>`)}</select></label>
-      <label>Текст<small>До 4000 символов. Жирный: &lt;b&gt;текст&lt;/b&gt;. Курсив: &lt;i&gt;текст&lt;/i&gt;. Ссылка: &lt;a href="https://адрес"&gt;текст&lt;/a&gt;. Сначала сообщение придёт только вам. Остальным оно уйдёт, когда вы нажмёте «Разослать» в истории ниже. Скорость около 20 сообщений в секунду, на 10 000 человек нужно примерно 8 минут. Отправленное отозвать нельзя.</small><textarea name="text" required maxlength="4000"></textarea></label><button>Прислать мне образец</button></form>
+      <label>Текст<small>Сначала сообщение придёт только вам. Остальным уйдёт, когда нажмёте «Разослать» в истории ниже. Отправленное отозвать нельзя.</small><textarea name="text" required maxlength="4000"></textarea></label><div class="row tools" hidden><button type="button" class="sec small" data-wrap="b"><b>Жирный</b></button><button type="button" class="sec small" data-wrap="i"><i>Курсив</i></button><button type="button" class="sec small" data-wrap="a">Ссылка</button><span class="mut">Выделите слово и нажмите кнопку</span></div><button>Прислать мне образец</button></form>
       <div class="card"><h2>История</h2>${list.length ? html`<div class="scroll"><table><tr><th>Дата</th><th>Получатели</th><th>Текст</th><th>Доставлено</th><th></th></tr>${list.map((b) => html`<tr><td>${date(b.created_at)}</td><td>${b.title ?? 'Все'}</td><td class="pre">${b.text.slice(0, 200)}</td><td>${b.status === 'draft' ? 'Черновик' : html`${num(b.sent)} из ${num(b.total)}${b.failed ? html`<br><span class="mut">не доставлено: ${num(b.failed)}</span>` : ''}`}</td>
       <td>${b.status === 'draft' ? act(b.id, 'start', 'Разослать') : b.status === 'sending' ? act(b.id, 'cancel', 'Остановить', 'bad') : b.status === 'cancelled' ? 'Остановлена' : 'Завершена'}</td></tr>`)}</table></div>` : html`<p class="mut">Рассылок пока не было.</p>`}</div>`, { refresh: list.some((b) => b.status === 'sending') ? 10 : undefined });
   });
@@ -363,7 +387,8 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
   app.get('/settings', async (req, reply) => {
     need(req, 'owner');
     const s = await getSettings(db);
-    return view(req, reply, 'Настройки', html`<div class="top"><div><h1>Настройки</h1><span class="mut">Действуют на все розыгрыши и применяются в течение пары минут. Если не уверены, оставьте значения по умолчанию. Пороги антифрода только отмечают участника для проверки и никого не блокируют.</span></div></div><form class="card" method="post" action="/settings">${csrf(req)}${Object.entries(SETTINGS).map(([k, d]) => html`<label>${d.label}<small>${d.help} По умолчанию: ${d.def}.</small><input type="number" name="${k}" min="0" required value="${(s as any)[k]}"></label>`)}<button>Сохранить</button></form>`);
+    const field = (k: keyof Settings) => html`<label>${SETTINGS[k].label}<small>${SETTINGS[k].help} По умолчанию: ${SETTINGS[k].def}.</small><input type="number" name="${k}" min="${k === 'reminder_hours' ? 0 : 1}" required value="${s[k]}"></label>`;
+    return view(req, reply, 'Настройки', html`<div class="top"><div><h1>Настройки</h1><span class="mut">Действуют на все розыгрыши и применяются в течение пары минут. Если не уверены, оставьте значения по умолчанию. Пороги антифрода только отмечают участника для проверки и никого не блокируют.</span></div></div><form class="card" method="post" action="/settings">${csrf(req)}${field('reminder_hours')}${field('recheck_minutes')}<details><summary>Пороги антифрода. Обычно менять не нужно</summary><br>${(['burst_count', 'mass_count', 'churn_percent', 'no_username_percent'] as const).map(field)}</details><br><button>Сохранить</button></form>`);
   });
   app.post('/settings', async (req, reply) => {
     need(req, 'owner');

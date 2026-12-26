@@ -47,6 +47,8 @@ function validate(i: GiveawayInput) {
   if (!i.title.trim()) throw new UserError('Укажите название');
   if (i.title.length > 200) throw new UserError('Название длиннее 200 символов');
   if (i.description.length > 2500 || i.rules.length > 3500) throw new UserError('Описание (до 2500) или правила (до 3500 символов) слишком длинные для Telegram');
+  const empty = i.prizes.findIndex((p) => !p.title);
+  if (empty >= 0) throw new UserError(`Приз ${empty + 1}: заполнено только пояснение, укажите сам приз`);
   if (i.prizes.length > 100) throw new UserError('Не больше 100 призовых мест');
   for (const d of [i.starts_at, i.ends_at]) if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(d)) throw new UserError('Укажите даты начала и окончания');
   if (i.ends_at <= i.starts_at) throw new UserError('Дата окончания должна быть позже даты начала');
