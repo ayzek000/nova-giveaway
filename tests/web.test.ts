@@ -1,0 +1,121 @@
+import type { FastifyInstance } from 'fastify';
+import { afterAll, beforeEach, expect, test } from 'vitest';
+import { createServer } from '../src/web/server.js';
+import { saveAdmin } from '../src/domain/admins.js';
+import { cfg, OWNER, setup, type H } from './helpers.js';
+
+let h: H, app: FastifyInstance;
+const close = async () => { await app?.close(); await h?.db.close(); };
+beforeEach(async () => { await close(); h = await setup(); app = (await createServer(cfg, h.db, h.bot, h.log)) as any; });
+afterAll(close);
+
+const form = (o: Record<string, string>) => ({ payload: new URLSearchParams(o).toString(), headers: { 'content-type': 'application/x-www-form-urlencoded' } });
+/** Вход по-настоящему: команда /admin в боте, ссылка, кнопка. */
+async function signIn(id: number) {
+  await h.bot.handleUpdate(h.msg(id, '/admin'));
+  const url: string = h.tg.last(id).kb.inline_keyboard[0][0].url;
+  const token = new URL(url).searchParams.get('token')!;
+  const r = await app.inject({ method: 'POST', url: '/login', ...form({ token }) });
+  const cookies = { sid: r.cookies.find((c) => c.name === 'sid')!.value };
+  const csrf = (await app.inject({ url: '/', cookies })).body.match(/name="_csrf" value="([^"]+)"/)![1]!;
+  return { token, cookies, csrf, post: (url: string, o: Record<string, string> = {}) => app.inject({ method: 'POST', url, cookies, ...form({ _csrf: csrf, ...o }) }) };
+}
+
+test('вход: без сессии нельзя, ссылка одноразовая, посторонний ссылку не получает', async () => {
+  for (const url of ['/', '/users', '/giveaways/1', '/audit', '/draws/1']) expect((await app.inject({ url })).headers.location).toBe('/login');
+  const s = await signIn(OWNER);
+  expect((await app.inject({ url: '/', cookies: s.cookies })).statusCode).toBe(200);
+  expect((await app.inject({ method: 'POST', url: '/login', ...form({ token: s.token }) })).statusCode).toBe(401);
+  await h.bot.handleUpdate(h.msg(77, '/admin'));
+  expect(h.tg.to(77).some((m) => JSON.stringify(m).includes('login'))).toBe(false);
+});
+
+test('CSRF и права администратора', async () => {
+  const g = await h.giveaway();
+  await h.join(1, g);
+  await saveAdmin(h.db, OWNER, [OWNER], { user_id: 901, name: 'Мод', role: 'admin', permissions: ['moderation'], active: true });
+  const m = await signIn(901), o = await signIn(OWNER);
+  expect((await app.inject({ method: 'POST', url: `/giveaways/${g}/action`, cookies: o.cookies, ...form({ action: 'pause' }) })).statusCode).toBe(403);
+  expect((await m.post(`/giveaways/${g}/action`, { action: 'pause' })).statusCode).toBe(403);
+  for (const u of ['/admins', '/audit', '/settings', '/broadcasts', '/giveaways/new']) expect((await app.inject({ url: u, cookies: m.cookies })).statusCode, u).toBe(403);
+  expect((await m.post('/admins', { user_id: '901', name: 'x', role: 'owner', active: 'on' })).statusCode).toBe(403);
+  await m.post('/users/1/moderate', { giveaway_id: String(g), moderation: 'disqualified', reason: 'накрутка' });
+  expect((await h.p(g, 1)).status).toBe('disqualified');
+  await saveAdmin(h.db, OWNER, [OWNER], { user_id: 901, name: 'Мод', role: 'admin', permissions: [], active: false });
+  expect((await app.inject({ url: '/', cookies: m.cookies })).headers.location).toBe('/login');
+});
+
+test('полный цикл розыгрыша через панель', async () => {
+  const s = await signIn(OWNER);
+  const f: Record<string, string> = { title: 'Новый <b>год</b>', description: 'd', rules: '', banner: '', starts_at: '2020-01-01T10:00', ends_at: '2099-01-01T10:00', channels: '@novadonat', prizes: 'Premium | год\nЗвёзды', base_tickets: '1', tickets_per_referral: '1', one_prize_per_user: 'on', referral_new_users_only: 'on' };
+  const bad = await s.post('/giveaways', { ...f, ends_at: '2019-01-01T10:00' });
+  expect(bad.statusCode).toBe(400);
+  expect(bad.body).toContain('Premium | год'); // введённое не потерялось
+  const url = (await s.post('/giveaways', f)).headers.location as string;
+  const id = Number(url.split('/')[2]);
+  expect((await h.db.one(`select starts_at from giveaways where id=$1`, [id]))!.starts_at.toISOString()).toBe('2020-01-01T05:00:00.000Z'); // Ташкент, UTC+5
+  const page = () => app.inject({ url, cookies: s.cookies }).then((r) => r.body);
+  expect(await page()).toContain('Новый &lt;b&gt;год&lt;/b&gt;');
+  await s.post(url + '/action', { action: 'launch' });
+  await h.join(1, id); await h.join(2, id);
+  await s.post(url, { ...f, title: 'Другое', prizes: 'Подмена', channels: '' }); // призы идущего розыгрыша не меняются
+  expect((await h.db.rows('select title from prizes order by place')).map((p) => p.title)).toEqual(['Premium', 'Звёзды']);
+  await s.post(url + '/action', { action: 'finish' }); // без подтверждения
+  expect((await h.db.one('select status from giveaways'))!.status).toBe('active');
+  await s.post(url + '/action', { action: 'finish', confirm: 'yes' });
+  await s.post(url + '/draw', { confirm: 'yes' });
+  await h.worker.drain();
+  expect(await page()).toContain('Опубликовать итоги');
+  await s.post(url + '/publish');
+  expect(await page()).toContain('Итоги опубликованы');
+  await s.post(url + '/draw', { confirm: 'yes', reason: 'причина' }); // без слова ПОВТОРИТЬ
+  expect(await h.db.rows('select 1 from draws')).toHaveLength(1);
+  await s.post(url + '/draw', { word: 'повторить', reason: 'причина' });
+  expect(await h.db.rows('select 1 from draws')).toHaveLength(2);
+  await h.worker.drain();
+  for (const u of ['/', '/giveaways', '/users?q=@user1', '/users/1', '/suspicious', '/broadcasts', '/admins', '/audit', '/settings', url + '/participants', '/giveaways/new'])
+    expect((await app.inject({ url: u, cookies: s.cookies })).statusCode, u).toBe(200);
+  expect((await app.inject({ url: '/draws/1', cookies: s.cookies })).json().winners).toHaveLength(2);
+});
+
+test('баннер загружается файлом', async () => {
+  const s = await signIn(OWNER), b = 'XX';
+  const field = (n: string, v: string) => `--${b}\r\ncontent-disposition: form-data; name="${n}"\r\n\r\n${v}\r\n`;
+  const send = (bytes: Buffer) => app.inject({ method: 'POST', url: '/giveaways', cookies: s.cookies, headers: { 'content-type': 'multipart/form-data; boundary=' + b },
+    payload: Buffer.concat([Buffer.from(Object.entries({ _csrf: s.csrf, title: 'Б', starts_at: '2030-01-01T10:00', ends_at: '2030-02-01T10:00' }).map(([k, v]) => field(k, v)).join('') + `--${b}\r\ncontent-disposition: form-data; name="file"; filename="a.png"\r\ncontent-type: image/png\r\n\r\n`), bytes, Buffer.from(`\r\n--${b}--\r\n`)]) });
+  expect((await send(Buffer.from('<svg>'))).statusCode).toBe(400);
+  expect((await send(Buffer.from('89504e470d0a1a0a', 'hex'))).statusCode).toBe(303);
+  expect((await h.db.one('select banner from giveaways'))!.banner).toContain('FILE_ID');
+});
+
+test('рассылка: образец, отправка, остановка', async () => {
+  const g = await h.giveaway();
+  for (let i = 1; i <= 5; i++) await h.join(i, g);
+  await h.worker.drain();
+  const s = await signIn(OWNER);
+  await s.post('/broadcasts', { text: 'Привет', giveaway_id: String(g) });
+  expect(h.tg.last(OWNER).text).toBe('Привет');
+  await s.post('/broadcasts/1/start'); await s.post('/broadcasts/1/start');
+  await h.worker.drain();
+  for (let i = 1; i <= 5; i++) expect(h.tg.to(i).filter((m) => m.text === 'Привет')).toHaveLength(1);
+  await s.post('/broadcasts', { text: 'Стоп', giveaway_id: '' });
+  await s.post('/broadcasts/2/start'); await s.post('/broadcasts/2/cancel');
+  await h.worker.drain();
+  expect(h.tg.sent.filter((m) => m.text === 'Стоп')).toHaveLength(1); // только образец
+});
+
+test('webhook: секрет обязателен, повтор обновления не обрабатывается дважды, сбой повторяется', async () => {
+  await h.giveaway();
+  const send = (u: any, secret = cfg.WEBHOOK_SECRET!) => app.inject({ method: 'POST', url: '/webhook', payload: u, headers: { 'x-telegram-bot-api-secret-token': secret } });
+  const u = h.msg(1, '/start');
+  expect((await send(u, 'wrong')).statusCode).toBe(401);
+  expect(await h.db.rows('select 1 from users')).toHaveLength(0);
+  await Promise.all([send(u), send(u), send(u)]);
+  expect(h.tg.to(1)).toHaveLength(1);
+  const v = h.msg(2, '/start');
+  h.tg.fail = (m) => (m === 'sendMessage' ? { code: 400, description: 'Bad Request: x' } : undefined);
+  expect((await send(v)).statusCode).toBe(500);
+  h.tg.fail = undefined;
+  expect((await send(v)).statusCode).toBe(200);
+  expect(h.tg.to(2)).toHaveLength(1);
+});

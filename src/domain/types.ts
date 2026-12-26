@@ -1,0 +1,28 @@
+export type GiveawayStatus = 'draft' | 'scheduled' | 'active' | 'finished' | 'cancelled';
+export interface Giveaway {
+  id: number; title: string; description: string; rules: string; banner: string | null;
+  starts_at: Date; ends_at: Date; status: GiveawayStatus; is_paused: boolean;
+  base_tickets: number; tickets_per_referral: number; one_prize_per_user: boolean; referral_new_users_only: boolean;
+  reminder_sent_at: Date | null; finished_at: Date | null; results_published_at: Date | null;
+  created_at: Date;
+}
+export interface Channel { giveaway_id: number; chat_id: number; title: string; url: string; position: number }
+export interface Prize { id: number; giveaway_id: number; place: number; title: string; description: string }
+export type ParticipantStatus = 'pending' | 'active' | 'inactive' | 'restricted' | 'disqualified';
+export interface Participant {
+  giveaway_id: number; user_id: number; subscribed: boolean; confirmed_at: Date | null; status: ParticipantStatus;
+  moderation: string; moderation_reason: string | null; restricted_until: Date | null; source: string;
+  tickets: number; confirmed_referrals: number; last_referral_at: Date; checked_at: Date | null; created_at: Date;
+}
+export interface Admin { user_id: number; name: string; role: 'owner' | 'admin'; permissions: string[]; active: boolean }
+export const PERMISSIONS = {
+  moderation: 'Модерация участников',
+  giveaways: 'Управление розыгрышами',
+  draw: 'Выбор победителей и публикация',
+  broadcast: 'Рассылки',
+} as const;
+export type Permission = keyof typeof PERMISSIONS;
+export const can = (a: Admin, p: Permission) => a.role === 'owner' || a.permissions.includes(p);
+
+/** Ошибка, текст которой можно показать администратору. */
+export class UserError extends Error {}

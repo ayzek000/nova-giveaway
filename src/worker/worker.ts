@@ -1,0 +1,208 @@
+import { GrammyError, type Api } from 'grammy';
+import type { Logger } from 'pino';
+import type { Config } from '../config.js';
+import type { Db } from '../db.js';
+import { notification } from '../bot/texts.js';
+import { drawStep, failDraw } from '../domain/draw.js';
+import { giveawayAction, getGiveaway } from '../domain/giveaways.js';
+import { claimJobs, enqueue, finishJob, requeueStuck, retryJob, type Job } from '../domain/jobs.js';
+import { getParticipant, getRank } from '../domain/participants.js';
+import { alertChannelProblem, ChannelConfigError, getChannels, refreshSubscription } from '../domain/subscriptions.js';
+import { getSettings } from '../domain/settings.js';
+import { scanFraud } from '../domain/antifraud.js';
+import type { Channel } from '../domain/types.js';
+import { displayName, esc, mapLimit, Pacer, sleep } from '../util.js';
+
+const MAX_ATTEMPTS = 6;
+/** Уведомления о приглашениях приходят пачками; в один чат Telegram пускает ~1 сообщение в секунду. */
+const MERGED = new Set(['referral_confirmed', 'referral_revoked']);
+const MERGE_GAP_MS = 3000;
+
+/** Фоновые задачи: очередь сообщений, перепроверка подписок, расписание. Запускать в одном экземпляре. */
+export class Worker {
+  private stopping = false;
+  private lastSent = new Map<number, number>();
+  private inflight = new Set<Promise<void>>();
+  private loops: Promise<void>[] = [];
+  /** Лимит Telegram ~30 сообщений/с на бота; оставляем запас ответам пользователям. */
+  readonly messages: Pacer;
+  readonly checks: Pacer;
+  constructor(private db: Db, private api: Api, private cfg: Config, private log: Logger, rate = { messages: 22, checks: 20 }) {
+    this.messages = new Pacer(rate.messages);
+    this.checks = new Pacer(rate.checks);
+  }
+
+  start() {
+    this.loops = [this.queueLoop(), this.every(30_000, () => this.schedule()), this.every(60_000, () => this.recheck()),
+      this.every(60_000, async () => scanFraud(this.db, await getSettings(this.db))), this.every(3_600_000, () => this.cleanup())];
+  }
+  async stop() { this.stopping = true; await Promise.all(this.loops); await Promise.all(this.inflight); }
+
+  private async every(ms: number, fn: () => Promise<unknown>) {
+    while (!this.stopping) {
+      try { await fn(); } catch (e: any) { this.log.error({ err: e?.message }, 'ошибка фоновой задачи'); }
+      for (let t = 0; t < ms && !this.stopping; t += 500) await sleep(500);
+    }
+  }
+
+  private async queueLoop() {
+    while (!this.stopping) {
+      try {
+        const free = 40 - this.inflight.size;
+        const jobs = free > 0 ? await claimJobs(this.db, free) : [];
+        for (const j of jobs) {
+          const p: Promise<void> = this.run(j).catch((e) => this.log.error({ err: e?.message, job: j.id }, 'сбой очереди')).finally(() => this.inflight.delete(p));
+          this.inflight.add(p);
+        }
+        if (!jobs.length) await (this.inflight.size ? Promise.race([sleep(500), ...this.inflight]) : sleep(500));
+      } catch (e: any) { this.log.error({ err: e?.message }, 'очередь недоступна'); await sleep(3000); }
+    }
+  }
+
+  /** Обрабатывает всё накопившееся и выходит (для тестов). */
+  async drain() { for (;;) { const jobs = await claimJobs(this.db, 40); if (!jobs.length) return; await Promise.all(jobs.map((j) => this.run(j))); } }
+
+  async run(job: Job) {
+    try {
+      if (job.kind === 'notify' && MERGED.has(job.payload.type)) {
+        const id = job.payload.user_id, now = Date.now();
+        if (now - (this.lastSent.get(id) ?? 0) < MERGE_GAP_MS) {
+          // откладываем вразброс: первая сработавшая задача заберёт с собой остальные
+          return void await retryJob(this.db, job.id, 3 + Math.random() * 3, 'объединение уведомлений', false);
+        }
+        if (this.lastSent.size > 20_000) this.lastSent.clear();
+        this.lastSent.set(id, now);
+      }
+      await this.execute(job);
+      await finishJob(this.db, job.id, 'done');
+    } catch (e: any) {
+      this.lastSent.delete(job.payload.user_id); // сообщение не ушло, пауза не нужна
+      if (e instanceof GrammyError) {
+        const retryAfter = e.parameters.retry_after;
+        if (retryAfter) { this.messages.pause(retryAfter); return void await retryJob(this.db, job.id, retryAfter, e.description, false); }
+        if (e.error_code === 403 && job.payload.user_id) await this.db.query('update users set bot_blocked = true where id = $1', [job.payload.user_id]);
+        if (e.error_code === 403 || e.error_code === 400) return void await finishJob(this.db, job.id, 'failed', e.description);
+      }
+      const msg = String(e?.message ?? e).slice(0, 500);
+      if (job.attempts >= MAX_ATTEMPTS) {
+        await finishJob(this.db, job.id, 'failed', msg);
+        this.log.error({ job: job.id, kind: job.kind, err: msg }, 'задача не выполнена');
+        if (job.kind === 'draw_step') await failDraw(this.db, job.payload.draw_id, 'Telegram долго не отвечал: ' + msg);
+      } else await retryJob(this.db, job.id, Math.min(300, 2 ** job.attempts * 2), msg);
+    }
+  }
+
+  private async send(userId: number, html: string, button?: { text: string; callback_data: string }) {
+    await this.messages.wait();
+    await this.api.sendMessage(userId, html, {
+      parse_mode: 'HTML', link_preview_options: { is_disabled: true },
+      ...(button ? { reply_markup: { inline_keyboard: [[button]] } } : {}),
+    });
+  }
+
+  private async execute(job: Job) {
+    const d = job.payload;
+    switch (job.kind) {
+      case 'draw_step':
+        if (!(await drawStep(this.db, this.api, this.checks, d.draw_id))) await enqueue(this.db, 'draw_step', d, { priority: 5 });
+        return;
+      case 'admin_alert': return this.alert(job.id, d);
+      case 'send': return this.send(d.user_id, d.html);
+      case 'broadcast': {
+        const b = await this.db.one('select text, status from broadcasts where id = $1', [job.broadcast_id]);
+        if (b?.status === 'sending') await this.send(d.user_id, b.text);
+        return;
+      }
+      case 'notify': {
+        const g = await getGiveaway(this.db, d.giveaway_id);
+        if (!g) return;
+        const p = await getParticipant(this.db, g.id, d.user_id);
+        const data: any = { ...d, tickets: p?.status === 'active' ? p.tickets : 0 };
+        if (d.invitee_id) data.invitee = displayName({ ...(await this.db.one('select * from users where id = $1', [d.invitee_id])), id: undefined });
+        if (MERGED.has(d.type)) {
+          const same = await this.db.rows(`update jobs set status = 'done', finished_at = now(), last_error = 'объединено' where status = 'queued' and kind = 'notify'
+            and payload->>'type' = $1 and payload->>'user_id' = $2 and payload->>'giveaway_id' = $3 returning payload`, [d.type, String(d.user_id), String(g.id)]);
+          data.count = 1 + same.length;
+          data.amount = same.reduce((n, r) => n + (r.payload.amount ?? 0), d.amount ?? 0);
+        }
+        if (d.type === 'referral_confirmed') data.rank = await getRank(this.db, g.id, d.user_id);
+        if (d.type === 'winner') data.prizes = await this.db.rows('select w.place, p.title from winners w join prizes p on p.id = w.prize_id where w.draw_id = $1 and w.user_id = $2 order by w.place', [d.draw_id, d.user_id]);
+        if (d.type === 'reminder' && p?.status !== 'active') return;
+        return this.send(d.user_id, notification(d.type, g, data, this.cfg.TIMEZONE),
+          d.type === 'unsubscribed' ? { text: 'Проверить подписку', callback_data: 'c:' + g.id } : { text: 'Открыть меню', callback_data: 'm:' + g.id });
+      }
+      default: throw new Error('неизвестный тип задачи: ' + job.kind);
+    }
+  }
+
+  /** Раскладывает оповещение по администраторам: каждому своя задача со своими повторами. */
+  private async alert(jobId: number, d: any) {
+    const g = d.giveaway_id ? await getGiveaway(this.db, d.giveaway_id) : undefined;
+    const title = g ? `«${esc(g.title)}»` : '';
+    const link = (path: string) => `\n\nПанель: ${this.cfg.PUBLIC_URL}${path}`;
+    const html = d.type === 'suspicious' ? `🔎 Участник <code>${d.user_id}</code> отмечен для проверки.\n${esc(d.reason)}${link('/users/' + d.user_id)}`
+      : d.type === 'mass' ? `📈 Необычно много регистраций: ${esc(d.message)}${link('/suspicious')}`
+      : d.type === 'channel' ? `⚠️ Проблема с каналом: ${esc(d.message)}`
+      : d.type === 'finished' ? `🏁 Розыгрыш ${title} завершён, начисления остановлены. Можно выбирать победителей.${link('/giveaways/' + d.giveaway_id)}`
+      : d.type === 'draw_done' ? `🏆 Победители розыгрыша ${title} выбраны. Проверьте и опубликуйте итоги.${link('/giveaways/' + d.giveaway_id)}`
+      : `⚠️ Выбор победителей ${title} не выполнен: ${esc(d.message)}`;
+    const need = ['suspicious', 'mass'].includes(d.type) ? 'moderation' : d.type.startsWith('draw') ? 'draw' : 'giveaways';
+    for (const a of await this.db.rows(`select user_id from admins where active and (role = 'owner' or $1 = any(permissions))`, [need]))
+      await enqueue(this.db, 'send', { user_id: a.user_id, html }, { dedupe: `alert:${jobId}:${a.user_id}`, priority: 1 });
+  }
+
+  /** Смена статусов по расписанию и напоминания. */
+  async schedule() {
+    await requeueStuck(this.db);
+    for (const g of await this.db.rows(`update giveaways set status = 'active', updated_at = now() where status = 'scheduled' and starts_at <= now() and deleted_at is null returning id`))
+      await this.db.query(`insert into audit_log (action, target) values ('giveaway.auto_start', $1)`, ['giveaway:' + g.id]);
+    for (const g of await this.db.rows(`select id from giveaways where status = 'active' and ends_at <= now() and deleted_at is null`)) {
+      await giveawayAction(this.db, null, g.id, 'finish');
+      await enqueue(this.db, 'admin_alert', { type: 'finished', giveaway_id: g.id }, { priority: 1, dedupe: 'alert:finished:' + g.id });
+    }
+    for (const r of await this.db.rows(`select user_id, giveaway_id from participants where moderation = 'restricted' and restricted_until <= now()`))
+      await this.db.query(`select moderate_participant($1,$2,'none','Срок ограничения истёк',null,null)`, [r.giveaway_id, r.user_id]);
+
+    const { reminder_hours } = await getSettings(this.db);
+    if (reminder_hours > 0) await this.db.tx(async (q) => {
+      // короткий розыгрыш не напоминает о себе сразу после старта
+      const due = (await q.query(`update giveaways set reminder_sent_at = now() where status = 'active' and not is_paused and reminder_sent_at is null
+        and ends_at - make_interval(hours => $1) between starts_at and now() returning id`, [reminder_hours])).rows;
+      for (const g of due) await q.query(`insert into jobs (kind, payload, priority, dedupe_key)
+        select 'notify', jsonb_build_object('type','reminder','user_id',p.user_id,'giveaway_id',p.giveaway_id), 50, 'reminder:'||p.giveaway_id||':'||p.user_id
+          from participants p join users u on u.id = p.user_id and not u.bot_blocked where p.giveaway_id = $1 and p.status = 'active'
+        on conflict (dedupe_key) do nothing`, [g.id]);
+    });
+    await this.db.query(`update broadcasts b set status = 'done' where status = 'sending' and not exists (select 1 from jobs where broadcast_id = b.id and status in ('queued','running'))`);
+  }
+
+  /** Страховка на случай пропущенных событий канала: по кругу перепроверяет давно не проверявшихся. */
+  async recheck(limit = 500) {
+    const { recheck_minutes } = await getSettings(this.db);
+    const rows = await this.db.rows(`select p.giveaway_id, p.user_id from participants p join giveaways g on g.id = p.giveaway_id
+      where g.status = 'active' and not g.is_paused and p.confirmed_at is not null and p.moderation <> 'disqualified'
+        and (p.checked_at is null or p.checked_at < now() - make_interval(mins => $1)) order by p.checked_at nulls first limit $2`, [recheck_minutes, limit]);
+    const channels = new Map<number, Channel[]>();
+    for (const id of new Set(rows.map((r) => r.giveaway_id as number))) channels.set(id, await getChannels(this.db, id));
+    let stop = false;
+    await mapLimit(rows, 10, async (r) => {
+      if (stop || this.stopping) return;
+      await this.checks.wait();
+      try { await refreshSubscription(this.db, this.api, r.giveaway_id, r.user_id, channels.get(r.giveaway_id)!); }
+      catch (e: any) {
+        stop = true; // сбой Telegram или канала: никого не трогаем, попробуем в следующий раз
+        if (e instanceof ChannelConfigError) await alertChannelProblem(this.db, e.message);
+        else if (e instanceof GrammyError && e.parameters.retry_after) this.checks.pause(e.parameters.retry_after);
+        else this.log.warn({ err: e?.message }, 'перепроверка подписок прервана');
+      }
+    });
+  }
+
+  private async cleanup() {
+    await this.db.query(`delete from processed_updates where created_at < now() - interval '3 days'`);
+    await this.db.query(`delete from admin_login_tokens where expires_at < now() - interval '1 day'`);
+    await this.db.query(`delete from admin_sessions where expires_at < now()`);
+    // ключи защиты от дублей живут вместе с задачами, поэтому хранятся с запасом
+    await this.db.query(`delete from jobs where status in ('done','failed','cancelled') and finished_at < now() - interval '180 days'`);
+  }
+}

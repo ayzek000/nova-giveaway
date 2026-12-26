@@ -1,0 +1,369 @@
+import { InputFile } from 'grammy';
+import { GrammyError } from 'grammy';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { saveAdmin } from '../domain/admins.js';
+import { audit } from '../domain/audit.js';
+import { currentWinners, drawProtocol, startDraw } from '../domain/draw.js';
+import { getGiveaway, getPrizes, giveawayAction, publishResults, saveGiveaway, type Action, type GiveawayInput } from '../domain/giveaways.js';
+import { getRank, leaderboard, referralStats } from '../domain/participants.js';
+import { getSettings, saveSettings, SETTINGS, type Settings } from '../domain/settings.js';
+import { getChannels } from '../domain/subscriptions.js';
+import { can, PERMISSIONS, UserError, type Giveaway } from '../domain/types.js';
+import { displayName, fmtDate } from '../util.js';
+import { html, type Raw } from './html.js';
+import type { Ctx } from './server.js';
+
+const G_STATUS: Record<string, [string, string]> = { draft: ['Черновик', ''], scheduled: ['Запланирован', 'warn'], active: ['Активен', 'ok'], finished: ['Завершён', ''], cancelled: ['Отменён', 'bad'] };
+const P_STATUS: Record<string, [string, string]> = { pending: ['Не подписан', 'warn'], active: ['Участвует', 'ok'], inactive: ['Отписался', 'warn'], restricted: ['Ограничен', 'bad'], disqualified: ['Дисквалифицирован', 'bad'] };
+const R_STATUS: Record<string, [string, string]> = { pending: ['Ожидает', 'warn'], confirmed: ['Засчитано', 'ok'], revoked: ['Снято', 'bad'], rejected: ['Не подлежит зачёту', ''] };
+const badge = ([t, c]: [string, string]) => html`<span class="badge ${c}">${t}</span>`;
+const gBadge = (g: Giveaway) => g.is_paused ? badge(['Приостановлен', 'warn']) : badge(G_STATUS[g.status]!);
+const name = (u: any) => displayName({ ...u, id: u.user_id ?? u.id });
+const num = (n: number) => Number(n).toLocaleString('ru-RU');
+const one = (v: unknown) => (Array.isArray(v) ? String(v[0] ?? '') : typeof v === 'string' ? v : '');
+const many = (v: unknown) => (Array.isArray(v) ? v.map(String) : typeof v === 'string' ? [v] : []);
+const body = (req: FastifyRequest) => (req.body ?? {}) as Record<string, unknown>;
+const idOf = (v: unknown) => { const n = Number(v); if (!Number.isSafeInteger(n) || n <= 0) throw new UserError('Неверный идентификатор'); return n; };
+const paramId = (req: FastifyRequest) => idOf((req.params as any).id);
+
+export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: Ctx) {
+  const tz = cfg.TIMEZONE;
+  const date = (d: Date | null | undefined) => (d ? fmtDate(d, tz) : '—');
+  const local = (d: Date) => new Intl.DateTimeFormat('sv-SE', { timeZone: tz, dateStyle: 'short', timeStyle: 'short' }).format(d).replace(' ', 'T');
+  const csrf = (req: FastifyRequest) => html`<input type="hidden" name="_csrf" value="${req.admin.csrf}">`;
+  const pager = (page: number, pages: number, href: (p: number) => string) => pages > 1 ? html`<div class="row pages">
+    ${page > 0 ? html`<a class="btn sec" href="${href(page - 1)}">Назад</a>` : ''}<span class="mut">Страница ${page + 1} из ${pages}</span>${page < pages - 1 ? html`<a class="btn sec" href="${href(page + 1)}">Дальше</a>` : ''}</div>` : '';
+  const tile = (label: string, v: number) => html`<div class="tile"><span>${label}</span><strong>${num(v)}</strong></div>`;
+  const pageOf = (req: FastifyRequest) => Math.max(0, Math.trunc(Number((req.query as any).page)) || 0);
+
+  // ─── обзор ───
+  app.get('/', async (req, reply) => {
+    const s = (await db.one(`select (select count(*) from users) users,
+      (select count(*) from users where created_at > now() - interval '24 hours') new_users,
+      (select count(distinct user_id) from participants p join giveaways g on g.id = p.giveaway_id and g.status = 'active' where p.status = 'active') active,
+      (select count(*) from referrals where status = 'confirmed') refs,
+      (select coalesce(sum(amount),0) from tickets where active) tickets,
+      (select count(*) from users where needs_review) flagged,
+      (select count(*) from giveaways where status = 'active' and deleted_at is null) giveaways,
+      (select count(*) from jobs where status = 'queued') queued,
+      (select count(*) from jobs where status = 'failed' and finished_at > now() - interval '24 hours') failed`))!;
+    const list = await db.rows<Giveaway & { n: number }>(`select g.*, (select count(*) from participants p where p.giveaway_id = g.id and p.status = 'active') n
+      from giveaways g where deleted_at is null and status in ('active','scheduled') order by status, ends_at limit 10`);
+    return view(req, reply, 'Обзор', html`<div class="top"><h1>Обзор</h1></div>
+      <div class="tiles">${tile('Пользователей', s.users)}${tile('Новых за 24 часа', s.new_users)}${tile('Активных участников', s.active)}${tile('Подтверждённых приглашений', s.refs)}${tile('Действующих билетов', s.tickets)}${tile('Ждут проверки', s.flagged)}${tile('Активных розыгрышей', s.giveaways)}</div>
+      <div class="card"><h2>Текущие розыгрыши</h2>${list.length ? html`<div class="scroll"><table><tr><th>Название</th><th>Статус</th><th>Окончание</th><th class="n">Участников</th></tr>
+        ${list.map((g) => html`<tr><td><a href="/giveaways/${g.id}">${g.title}</a></td><td>${gBadge(g)}</td><td>${date(g.ends_at)}</td><td class="n">${num(g.n)}</td></tr>`)}</table></div>`
+      : html`<p class="mut">Нет активных розыгрышей. ${can(req.admin, 'giveaways') ? html`<a href="/giveaways/new">Создать розыгрыш</a>` : ''}</p>`}</div>
+      <p class="mut">Сообщений в очереди: ${num(s.queued)}. Не доставлено за 24 часа: ${num(s.failed)}.</p>`);
+  });
+
+  // ─── розыгрыши ───
+  app.get('/giveaways', async (req, reply) => {
+    const list = await db.rows<Giveaway & { n: number }>(`select g.*, (select count(*) from participants p where p.giveaway_id = g.id) n from giveaways g where deleted_at is null order by id desc`);
+    return view(req, reply, 'Розыгрыши', html`<div class="top"><h1>Розыгрыши</h1>${can(req.admin, 'giveaways') ? html`<a class="btn" href="/giveaways/new">Создать розыгрыш</a>` : ''}</div>
+      <div class="card">${list.length ? html`<div class="scroll"><table><tr><th>Название</th><th>Статус</th><th>Начало</th><th>Окончание</th><th class="n">Участников</th></tr>
+      ${list.map((g) => html`<tr><td><a href="/giveaways/${g.id}">${g.title}</a></td><td>${gBadge(g)}</td><td>${date(g.starts_at)}</td><td>${date(g.ends_at)}</td><td class="n">${num(g.n)}</td></tr>`)}</table></div>` : html`<p class="mut">Розыгрышей пока нет.</p>`}</div>`);
+  });
+
+  const parseForm = (b: Record<string, unknown>): GiveawayInput => ({
+    title: one(b.title), description: one(b.description).replace(/\r/g, ''), rules: one(b.rules).replace(/\r/g, ''), banner: one(b.banner).trim() || null,
+    starts_at: one(b.starts_at).slice(0, 16), ends_at: one(b.ends_at).slice(0, 16), channels: one(b.channels).split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
+    prizes: one(b.prizes).split('\n').map((l) => l.trim()).filter(Boolean).map((l) => { const [t, ...d] = l.split('|'); return { title: t!.trim(), description: d.join('|').trim() }; }),
+    base_tickets: Number(one(b.base_tickets) || 1), tickets_per_referral: Number(one(b.tickets_per_referral) || 1),
+    one_prize_per_user: one(b.one_prize_per_user) === 'on', referral_new_users_only: one(b.referral_new_users_only) === 'on',
+  });
+  const form = (req: FastifyRequest, id: number | null, i: GiveawayInput, active: boolean) => html`<div class="top"><h1>${id ? 'Изменить розыгрыш' : 'Новый розыгрыш'}</h1></div>
+    ${active ? html`<div class="flash">Розыгрыш идёт. Призы, канал и правила начисления билетов менять нельзя: участники вступали на этих условиях.</div>` : ''}
+    <form class="card" method="post" enctype="multipart/form-data" action="${id ? `/giveaways/${id}` : '/giveaways'}">${csrf(req)}
+    <label>Название<input name="title" required maxlength="200" value="${i.title}"></label>
+    <label>Описание<textarea name="description" maxlength="2500">${i.description}</textarea></label>
+    <div class="two"><label>Начало<small>Часовой пояс: ${tz}</small><input type="datetime-local" name="starts_at" required value="${i.starts_at}" ${active ? 'readonly' : ''}></label>
+    <label>Окончание<small>Часовой пояс: ${tz}</small><input type="datetime-local" name="ends_at" required value="${i.ends_at}"></label></div>
+    ${active ? '' : html`<label>Обязательный канал<small>@username, ссылка t.me или числовой ID. Каждый канал с новой строки, итоги публикуются в первом. Бот должен быть администратором.</small><textarea name="channels" style="min-height:60px">${i.channels.join('\n')}</textarea></label>
+    <label>Призы<small>Одна строка — одно призовое место, по порядку. Описание можно добавить после знака |</small><textarea name="prizes" placeholder="Telegram Premium на год | активация в течение суток">${i.prizes.map((p) => p.title + (p.description ? ' | ' + p.description : '')).join('\n')}</textarea></label>`}
+    <label>Правила участия<small>Условия о билетах, подписке и выборе победителей бот добавит сам.</small><textarea name="rules" maxlength="3500">${i.rules}</textarea></label>
+    <div class="two"><label>Баннер: файл<small>JPG или PNG до 10 МБ. Предпросмотр придёт вам в Telegram.</small><input type="file" name="file" accept="image/jpeg,image/png"></label>
+    <label>Баннер: ссылка<small>${i.banner && !i.banner.startsWith('http') ? 'Загружен файл. Очистите поле, чтобы убрать баннер.' : 'Или адрес картинки'}</small><input name="banner" value="${i.banner ?? ''}"></label></div>
+    ${active ? '' : html`<div class="two"><label>Билетов за участие<input type="number" name="base_tickets" min="0" max="1000" value="${i.base_tickets}"></label>
+    <label>Билетов за каждого подтверждённого друга<input type="number" name="tickets_per_referral" min="0" max="1000" value="${i.tickets_per_referral}"></label></div>
+    <label class="chk"><input type="checkbox" name="one_prize_per_user" ${i.one_prize_per_user ? 'checked' : ''}><span>Не больше одного приза на участника</span></label>
+    <label class="chk"><input type="checkbox" name="referral_new_users_only" ${i.referral_new_users_only ? 'checked' : ''}><span>Засчитывать только тех, кто раньше не участвовал в розыгрышах бота</span></label>`}
+    <div class="row"><button>Сохранить</button><a class="btn sec" href="${id ? `/giveaways/${id}` : '/giveaways'}">Отмена</a></div></form>`;
+
+  app.get('/giveaways/new', async (req, reply) => {
+    need(req, 'giveaways');
+    const now = Date.now();
+    return view(req, reply, 'Новый розыгрыш', form(req, null, { title: '', description: '', rules: '', banner: null, starts_at: local(new Date(now)), ends_at: local(new Date(now + 14 * 864e5)), channels: [], prizes: [], base_tickets: 1, tickets_per_referral: 1, one_prize_per_user: true, referral_new_users_only: true }, false));
+  });
+  app.get('/giveaways/:id/edit', async (req, reply) => {
+    need(req, 'giveaways');
+    const g = await getGiveaway(db, paramId(req));
+    if (!g) throw new UserError('Розыгрыш не найден');
+    const ch = await getChannels(db, g.id);
+    return view(req, reply, 'Изменить розыгрыш', form(req, g.id, { ...g, starts_at: local(g.starts_at), ends_at: local(g.ends_at), channels: ch.map((c) => String(c.chat_id)), prizes: await getPrizes(db, g.id) }, g.status === 'active'));
+  });
+  const save = async (req: FastifyRequest, reply: any, id: number | null) => {
+    need(req, 'giveaways');
+    const b = body(req);
+    const input = parseForm(b);
+    try {
+      if (Buffer.isBuffer(b.file) && b.file.length) {
+        const png = b.file.subarray(0, 4).toString('hex') === '89504e47', jpg = b.file.subarray(0, 3).toString('hex') === 'ffd8ff';
+        if (!png && !jpg) throw new UserError('Баннер должен быть в формате JPG или PNG');
+        try {
+          const m = await bot.api.sendPhoto(req.admin.user_id, new InputFile(b.file, png ? 'banner.png' : 'banner.jpg'), { caption: 'Баннер розыгрыша' });
+          input.banner = m.photo.at(-1)!.file_id;
+        } catch (e) { if (e instanceof GrammyError) throw new UserError('Telegram не принял картинку: ' + e.description); throw e; }
+      } else if (input.banner && !/^(https:\/\/\S+|[\w-]{20,})$/.test(input.banner)) throw new UserError('Ссылка на баннер должна начинаться с https://');
+      const gid = await saveGiveaway(db, bot.api, bot.botInfo.id, tz, req.admin.user_id, id, input);
+      return done(reply, '/giveaways/' + gid, 'Розыгрыш сохранён');
+    } catch (e) {
+      if (!(e instanceof UserError)) throw e;
+      const g = id ? await getGiveaway(db, id) : undefined; // введённое не теряется
+      return view(req, reply, 'Розыгрыш', form(req, id, input, g?.status === 'active'), { err: e.message, status: 400 });
+    }
+  };
+  app.post('/giveaways', (req, reply) => save(req, reply, null));
+  app.post('/giveaways/:id', (req, reply) => save(req, reply, paramId(req)));
+
+  app.get('/giveaways/:id', async (req, reply) => {
+    const id = paramId(req);
+    const g = await getGiveaway(db, id);
+    if (!g) return view(req, reply, 'Не найдено', html`<h1>Розыгрыш не найден</h1>`, { status: 404 });
+    const [prizes, channels, winners, draws, top] = await Promise.all([getPrizes(db, id), getChannels(db, id), currentWinners(db, id),
+      db.rows('select * from draws where giveaway_id = $1 order by draw_no desc', [id]), leaderboard(db, id, 0, 10)]);
+    const s = (await db.one(`select count(*) total, count(*) filter (where status='active') active, count(*) filter (where status='pending') pending,
+      count(*) filter (where status='inactive') inactive, count(*) filter (where status in ('restricted','disqualified')) moderated,
+      coalesce(sum(tickets) filter (where status='active'),0) tickets, (select count(*) from referrals where giveaway_id=$1 and status='confirmed') refs from participants where giveaway_id=$1`, [id]))!;
+    const running = draws.find((d) => d.status === 'verifying');
+    const checked = running ? (await db.one(`select count(*) n from participants where giveaway_id=$1 and status='active' and checked_at >= $2`, [id, running.started_at]))!.n : 0;
+    const act = (action: string, label: string, cls = '') => html`<form method="post" action="/giveaways/${id}/action">${csrf(req)}<input type="hidden" name="action" value="${action}"><button class="${cls}">${label}</button></form>`;
+    const confirmAct = (action: string, label: string, warn: string) => html`<details><summary>${label}</summary><form method="post" action="/giveaways/${id}/action">${csrf(req)}<input type="hidden" name="action" value="${action}"><label class="chk"><input type="checkbox" name="confirm" value="yes" required><span>${warn}</span></label><button class="bad">${label}</button></form></details>`;
+    const mg = can(req.admin, 'giveaways'), dr = can(req.admin, 'draw');
+    const completed = draws.some((d) => d.status === 'completed');
+    return view(req, reply, g.title, html`<div class="top"><div><h1>${g.title}</h1>${gBadge(g)} <span class="mut">${date(g.starts_at)} — ${date(g.finished_at ?? g.ends_at)}</span></div>
+      <div class="row">${mg && ['draft', 'scheduled', 'active'].includes(g.status) ? html`<a class="btn sec" href="/giveaways/${id}/edit">Изменить</a>` : ''}
+      ${mg && g.status === 'draft' ? act('launch', 'Запустить') : ''}${mg && g.status === 'scheduled' ? act('unschedule', 'Вернуть в черновик', 'sec') : ''}
+      ${mg && g.status === 'active' ? (g.is_paused ? act('resume', 'Возобновить') : act('pause', 'Приостановить', 'sec')) : ''}</div></div>
+      <div class="tiles">${tile('Зарегистрировано', s.total)}${tile('Участвуют', s.active)}${tile('Не подписались', s.pending)}${tile('Отписались', s.inactive)}${tile('Ограничены', s.moderated)}${tile('Приглашений', s.refs)}${tile('Билетов в игре', s.tickets)}</div>
+      ${g.status === 'finished' ? html`<div class="card"><h2>Победители</h2>
+        ${running ? html`<p>Идёт перепроверка подписок: ${num(checked)} из ${num(s.active)}. Страница обновляется сама.</p>` : ''}
+        ${winners.length ? html`<div class="scroll"><table><tr><th>Место</th><th>Победитель</th><th>Приз</th><th class="n">Билетов</th></tr>
+          ${winners.map((w) => html`<tr><td>${w.place}</td><td><a href="/users/${w.user_id}">${name(w)}</a>${w.bot_blocked ? html` <span class="badge warn">заблокировал бота</span>` : ''}${w.participant_status !== 'active' ? html` ${badge(P_STATUS[w.participant_status]!)}` : ''}</td><td>${w.prize}</td><td class="n">${num(w.tickets)}</td></tr>`)}</table></div>
+          ${prizes.length > winners.length ? html`<p class="mut">Участников меньше, чем призов: ${prizes.length - winners.length} мест не разыграно.</p>` : ''}<br>` : ''}
+        ${dr && !running && !completed ? html`<p class="mut">Сначала бот перепроверит подписку каждого участника и исключит недействительные билеты, затем выберет победителей случайно, с учётом билетов.</p><form method="post" action="/giveaways/${id}/draw">${csrf(req)}<label class="chk"><input type="checkbox" name="confirm" value="yes" required><span>Приём участников окончен, модерация завершена</span></label><button>Выбрать победителей</button></form>` : ''}
+        ${dr && completed && !running ? html`${g.results_published_at ? html`<p class="mut">Итоги опубликованы ${date(g.results_published_at)}.</p>` : html`<form method="post" action="/giveaways/${id}/publish">${csrf(req)}<button>Опубликовать итоги в «${channels[0]?.title ?? ''}»</button></form>`}
+          <details><summary>Выбрать победителей повторно</summary><form method="post" action="/giveaways/${id}/draw">${csrf(req)}<p>Текущие победители будут заменены. Прежний результат останется в истории, причина попадёт в журнал.${g.results_published_at ? ' Итоги уже опубликованы: новый результат потребует новой публикации.' : ''}</p>
+          <label>Причина<input name="reason" required minlength="5"></label><label>Для подтверждения введите слово ПОВТОРИТЬ<input name="word" required autocomplete="off"></label><button class="bad">Выбрать повторно</button></form></details>` : ''}
+        ${draws.length ? html`<details><summary>История выборов (${draws.length})</summary><div class="scroll"><table><tr><th>№</th><th>Дата</th><th>Состояние</th><th>Участников / билетов</th><th>Протокол</th></tr>
+          ${draws.map((d) => html`<tr><td>${d.draw_no}</td><td>${date(d.completed_at ?? d.started_at)}</td><td>${{ verifying: 'Перепроверка', completed: 'Действует', failed: 'Не выполнен', superseded: 'Заменён' }[d.status as string]}${d.error ? html`<br><span class="mut">${d.error}</span>` : ''}${d.reason ? html`<br><span class="mut">Причина: ${d.reason}</span>` : ''}</td><td>${d.entries_count ? `${num(d.entries_count)} / ${num(d.total_tickets)}` : '—'}</td><td>${d.seed && dr ? html`<a href="/draws/${d.id}">Скачать JSON</a>` : '—'}</td></tr>`)}</table></div></details>` : ''}</div>` : ''}
+      <div class="cols"><div class="card"><h2>Условия</h2><dl><dt>Канал</dt><dd>${channels.length ? channels.map((c) => html`<a href="${c.url}" rel="noreferrer">${c.title}</a><br>`) : 'не указан'}</dd><dt>Билетов за участие</dt><dd>${g.base_tickets}</dd><dt>За приглашение</dt><dd>${g.tickets_per_referral}</dd><dt>Призов на человека</dt><dd>${g.one_prize_per_user ? 'не больше одного' : 'без ограничений'}</dd><dt>Кого засчитывать</dt><dd>${g.referral_new_users_only ? 'только новых для бота' : 'всех приглашённых'}</dd><dt>Призы</dt><dd>${prizes.length ? prizes.map((p) => html`${p.place}. ${p.title}${p.description ? html` <span class="mut">${p.description}</span>` : ''}<br>`) : 'не указаны'}</dd></dl>
+        ${mg && g.status === 'active' ? confirmAct('finish', 'Завершить розыгрыш', 'Остановить регистрацию и начисления. Возобновить их будет нельзя.') : ''}
+        ${mg && ['draft', 'scheduled', 'active'].includes(g.status) ? confirmAct('cancel', 'Отменить розыгрыш', 'Отменить без выбора победителей. Вернуть розыгрыш будет нельзя.') : ''}
+        ${req.admin.role === 'owner' && ['draft', 'cancelled'].includes(g.status) ? confirmAct('delete', 'Удалить розыгрыш', 'Убрать из панели. Данные останутся в базе.') : ''}</div>
+      <div class="card"><h2>Лучшие по приглашениям</h2>${top.rows.length ? html`<table><tr><th>Место</th><th>Участник</th><th class="n">Приглашений</th></tr>${top.rows.map((r) => html`<tr><td>${r.rank}</td><td><a href="/users/${r.user_id}">${name(r)}</a></td><td class="n">${num(r.confirmed_referrals)}</td></tr>`)}</table>` : html`<p class="mut">Участников пока нет.</p>`}<p><br><a href="/giveaways/${id}/participants">Все участники</a></p></div></div>`, { refresh: running ? 5 : undefined });
+  });
+
+  app.get('/giveaways/:id/participants', async (req, reply) => {
+    const id = paramId(req), size = 50, st = String((req.query as any).status ?? '');
+    const g = await getGiveaway(db, id);
+    if (!g) throw new UserError('Розыгрыш не найден');
+    const filter = P_STATUS[st] ? st : null;
+    const total = (await db.one('select count(*) n from participants where giveaway_id=$1 and ($2::text is null or status=$2)', [id, filter]))!.n;
+    const n = Math.max(1, Math.ceil(total / size)), page = Math.min(pageOf(req), n - 1);
+    const rows = await db.rows(`select p.*, u.username, u.first_name, u.last_name from participants p join users u on u.id=p.user_id
+      where giveaway_id=$1 and ($2::text is null or status=$2) order by confirmed_referrals desc, last_referral_at, p.user_id limit $3 offset $4`, [id, filter, size, page * size]);
+    return view(req, reply, 'Участники', html`<div class="top"><div><h1>Участники</h1><a href="/giveaways/${id}">${g.title}</a></div>
+      <form class="row"><select name="status" aria-label="Статус" style="width:auto;margin:0"><option value="">Все статусы</option>${Object.entries(P_STATUS).map(([k, v]) => html`<option value="${k}" ${k === filter ? 'selected' : ''}>${v[0]}</option>`)}</select><button class="sec">Показать</button></form></div>
+      <div class="card"><div class="scroll"><table><tr><th>Участник</th><th>Статус</th><th class="n">Приглашений</th><th class="n">Билетов</th><th>Регистрация</th></tr>
+      ${rows.map((p) => html`<tr><td><a href="/users/${p.user_id}">${name(p)}</a></td><td>${badge(P_STATUS[p.status]!)}</td><td class="n">${num(p.confirmed_referrals)}</td><td class="n">${num(p.status === 'active' ? p.tickets : 0)}</td><td>${date(p.created_at)}</td></tr>`)}</table></div>${rows.length ? '' : html`<p class="mut">Никого не найдено.</p>`}
+      ${pager(page, n, (p) => `/giveaways/${id}/participants?status=${filter ?? ''}&page=${p}`)}</div>`);
+  });
+
+  app.post('/giveaways/:id/action', async (req, reply) => {
+    const id = paramId(req), a = one(body(req).action) as Action;
+    const names: Record<Action, string> = { launch: 'Розыгрыш запущен', unschedule: 'Розыгрыш снова в черновиках', pause: 'Розыгрыш приостановлен', resume: 'Розыгрыш возобновлён', finish: 'Розыгрыш завершён, можно выбирать победителей', cancel: 'Розыгрыш отменён', delete: 'Розыгрыш удалён' };
+    if (!Object.hasOwn(names, a)) throw new UserError('Неизвестное действие');
+    need(req, a === 'delete' ? 'owner' : 'giveaways');
+    if (['finish', 'cancel', 'delete'].includes(a) && one(body(req).confirm) !== 'yes') throw new UserError('Действие не подтверждено');
+    await giveawayAction(db, req.admin.user_id, id, a);
+    return done(reply, a === 'delete' ? '/giveaways' : '/giveaways/' + id, names[a]);
+  });
+  app.post('/giveaways/:id/draw', async (req, reply) => {
+    need(req, 'draw');
+    const id = paramId(req), b = body(req);
+    const repeat = !!(await db.one(`select 1 from draws where giveaway_id=$1 and status='completed'`, [id]));
+    if (repeat ? one(b.word).trim().toUpperCase() !== 'ПОВТОРИТЬ' : one(b.confirm) !== 'yes') throw new UserError('Действие не подтверждено');
+    await startDraw(db, id, req.admin.user_id, one(b.reason));
+    return done(reply, '/giveaways/' + id, 'Выбор победителей запущен');
+  });
+  app.post('/giveaways/:id/publish', async (req, reply) => {
+    need(req, 'draw');
+    await publishResults(db, bot.api, req.admin.user_id, paramId(req));
+    return done(reply, '/giveaways/' + paramId(req), 'Итоги опубликованы, уведомления отправляются');
+  });
+  app.get('/draws/:id', async (req, reply) => {
+    need(req, 'draw');
+    const p = await drawProtocol(db, paramId(req));
+    if (!p) throw new UserError('Протокол не найден');
+    return reply.header('content-disposition', `attachment; filename="draw-${p.draw_id}.json"`).type('application/json').send(JSON.stringify(p, null, 1));
+  });
+
+  // ─── участники ───
+  app.get('/users', async (req, reply) => {
+    const q = String((req.query as any).q ?? '').trim().replace(/^@/, '');
+    const like = q.toLowerCase().replace(/[\\%_]/g, '\\$&') + '%';
+    const rows = await db.rows(`select u.*, (select count(*) from referrals r where r.inviter_id=u.id and r.status='confirmed') refs from users u
+      where $1 = '' or u.id::text = $1 or lower(u.username) like $2 or lower(concat_ws(' ', u.first_name, u.last_name)) like $2 order by u.created_at desc limit 50`, [q, like]);
+    return view(req, reply, 'Участники', html`<div class="top"><h1>Участники</h1><form class="row"><input name="q" value="${q}" placeholder="Telegram ID, username или имя" aria-label="Поиск" style="width:280px;margin:0"><button>Найти</button></form></div>
+      <div class="card">${rows.length ? html`<div class="scroll"><table><tr><th>Пользователь</th><th>Telegram ID</th><th class="n">Приглашений</th><th>Регистрация</th><th></th></tr>${rows.map((u) => html`<tr><td><a href="/users/${u.id}">${name(u)}</a></td><td>${u.id}</td><td class="n">${num(u.refs)}</td><td>${date(u.created_at)}</td><td>${u.needs_review ? badge(['Проверить', 'warn']) : ''}</td></tr>`)}</table></div>${rows.length === 50 ? html`<p class="mut"><br>Показаны последние 50. Уточните поиск.</p>` : ''}` : html`<p class="mut">Никого не найдено.</p>`}</div>`);
+  });
+
+  app.get('/users/:id', async (req, reply) => {
+    const id = paramId(req);
+    const u = await db.one('select u.*, i.username iu, i.first_name ifn, i.last_name iln from users u left join users i on i.id = u.first_inviter_id where u.id=$1', [id]);
+    if (!u) return view(req, reply, 'Не найдено', html`<h1>Пользователь не найден</h1>`, { status: 404 });
+    const [parts, subs, events, invited, history] = await Promise.all([
+      db.rows('select p.*, g.title, l.code from participants p join giveaways g on g.id=p.giveaway_id join referral_links l using (giveaway_id, user_id) where p.user_id=$1 order by p.giveaway_id desc', [id]),
+      db.rows('select s.*, (select title from giveaway_channels c where c.chat_id=s.chat_id limit 1) title from subscriptions s where user_id=$1', [id]),
+      db.rows('select * from suspicious_events where user_id=$1 order by id desc limit 50', [id]),
+      db.rows('select r.*, g.title, u.username, u.first_name, u.last_name from referrals r join users u on u.id=r.invitee_id join giveaways g on g.id=r.giveaway_id where r.inviter_id=$1 order by r.id desc limit 100', [id]),
+      db.rows(`select a.*, ad.name from audit_log a left join admins ad on ad.user_id=a.actor_id where target=$1 order by id desc limit 30`, ['user:' + id])]);
+    const mod = can(req.admin, 'moderation');
+    const cards: Raw[] = [];
+    for (const p of parts) {
+      const [r, rank, tk] = await Promise.all([referralStats(db, p.giveaway_id, id), getRank(db, p.giveaway_id, id), db.rows('select kind, count(*) n, sum(amount) s from tickets where giveaway_id=$1 and user_id=$2 and active group by kind', [p.giveaway_id, id])]);
+      const T: Record<string, string> = { base: 'за участие', referral: 'за приглашения', promo: 'промокоды', bonus: 'бонусы' };
+      cards.push(html`<div class="card"><h2><a href="/giveaways/${p.giveaway_id}">${p.title}</a> ${badge(P_STATUS[p.status]!)}</h2><dl>
+        <dt>Билеты</dt><dd>${num(p.status === 'active' ? p.tickets : 0)} ${tk.length ? html`<span class="mut">(${tk.map((t) => `${T[t.kind]}: ${t.s}`).join(', ')}${p.status !== 'active' ? ', не действуют' : ''})</span>` : ''}</dd>
+        <dt>Приглашения</dt><dd>${r.total}: засчитано ${r.confirmed}, ожидает ${r.pending}, снято ${r.revoked}${r.rejected ? `; не подлежит зачёту ${r.rejected}` : ''}</dd><dt>Место</dt><dd>${rank ?? '—'}</dd><dt>Код ссылки</dt><dd><code>${p.code}</code></dd><dt>Проверка подписки</dt><dd>${date(p.checked_at)}</dd>
+        ${p.moderation !== 'none' ? html`<dt>Причина</dt><dd>${p.moderation_reason}${p.restricted_until ? `, до ${date(p.restricted_until)}` : ''}</dd>` : ''}</dl>
+        ${mod ? html`<details><summary>${p.moderation === 'none' ? 'Ограничить участие' : 'Изменить решение'}</summary><form method="post" action="/users/${id}/moderate">${csrf(req)}<input type="hidden" name="giveaway_id" value="${p.giveaway_id}">
+          <label>Действие<select name="moderation">${p.moderation !== 'none' ? html`<option value="none">Восстановить участие</option>` : ''}<option value="restricted">Временно ограничить</option><option value="disqualified">Дисквалифицировать</option></select></label>
+          <label>Причина<small>Участник увидит её в уведомлении</small><input name="reason" required maxlength="500"></label><label>Ограничить до<small>Только для временного ограничения. Пусто — до ручного снятия.</small><input type="datetime-local" name="until"></label><button>Применить</button></form></details>` : ''}</div>`);
+    }
+    const K: Record<string, string> = { low: '', medium: 'warn', high: 'bad' };
+    return view(req, reply, name(u), html`<div class="top"><div><h1>${name(u)}</h1>${u.needs_review ? badge(['Нужна проверка', 'warn']) : ''}</div></div>
+      ${u.needs_review ? html`<div class="card"><h2>Отмечен для проверки</h2><p>${u.review_reason}</p>${mod ? html`<form method="post" action="/users/${id}/approve">${csrf(req)}<button>Подтвердить участие</button> <span class="mut">Снимет отметку и закроет события ниже.</span></form>` : ''}</div>` : ''}
+      <div class="cols"><div class="card"><h2>Профиль</h2><dl><dt>Telegram ID</dt><dd>${u.id}</dd><dt>Имя</dt><dd>${[u.first_name, u.last_name].filter(Boolean).join(' ') || '—'}</dd><dt>Username</dt><dd>${u.username ? '@' + u.username : '—'}</dd><dt>Регистрация</dt><dd>${date(u.created_at)}</dd><dt>Источник</dt><dd>${u.source === 'direct' ? 'сам' : u.source === 'referral' ? 'по приглашению' : u.source}</dd><dt>Пригласил</dt><dd>${u.first_inviter_id ? html`<a href="/users/${u.first_inviter_id}">${name({ id: u.first_inviter_id, username: u.iu, first_name: u.ifn, last_name: u.iln })}</a>` : '—'}</dd><dt>Бот</dt><dd>${u.bot_blocked ? 'заблокирован пользователем' : 'доступен'}</dd>
+        <dt>Подписка</dt><dd>${subs.length ? subs.map((s) => html`${s.title ?? s.chat_id}: ${s.is_member ? 'да' : 'нет'}, проверено ${date(s.checked_at)}<br>`) : 'не проверялась'}</dd></dl></div>${cards}</div>
+      ${events.length ? html`<div class="card"><h2>Подозрительные события</h2><div class="scroll"><table>${events.map((e) => html`<tr><td>${date(e.created_at)}</td><td><span class="badge ${K[e.severity]}">${{ low: 'слабый', medium: 'средний', high: 'сильный' }[e.severity as string]}</span></td><td>${e.reason}</td><td class="mut">${e.resolved_at ? 'проверено' : ''}</td></tr>`)}</table></div></div>` : ''}
+      <div class="card"><h2>История приглашений</h2>${invited.length ? html`<div class="scroll"><table><tr><th>Приглашённый</th><th>Розыгрыш</th><th>Статус</th><th>Перешёл</th><th>Засчитан</th></tr>${invited.map((r) => html`<tr><td><a href="/users/${r.invitee_id}">${name({ ...r, id: r.invitee_id })}</a></td><td>${r.title}</td><td>${badge(R_STATUS[r.status]!)}</td><td>${date(r.created_at)}</td><td>${date(r.confirmed_at)}</td></tr>`)}</table></div>` : html`<p class="mut">Приглашений нет.</p>`}</div>
+      ${history.length ? html`<div class="card"><h2>Действия администраторов</h2><div class="scroll"><table>${history.map((h) => html`<tr><td>${date(h.created_at)}</td><td>${h.name ?? 'Система'}</td><td>${h.action}</td><td>${h.details.reason ?? ''}</td></tr>`)}</table></div></div>` : ''}`);
+  });
+
+  app.post('/users/:id/moderate', async (req, reply) => {
+    need(req, 'moderation');
+    const id = paramId(req), b = body(req), m = one(b.moderation), reason = one(b.reason).trim(), until = one(b.until);
+    if (!['none', 'restricted', 'disqualified'].includes(m)) throw new UserError('Неизвестное действие');
+    if (!reason) throw new UserError('Укажите причину');
+    if (until && !/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(until)) throw new UserError('Неверная дата');
+    await db.query(`select moderate_participant($1,$2,$3,$4,$5::timestamp at time zone $6,$7)`, [idOf(one(b.giveaway_id)), id, m, reason, m === 'restricted' && until ? until : null, tz, req.admin.user_id]);
+    return done(reply, '/users/' + id, m === 'none' ? 'Участие восстановлено' : m === 'restricted' ? 'Участие ограничено' : 'Участник дисквалифицирован');
+  });
+  app.post('/users/:id/approve', async (req, reply) => {
+    need(req, 'moderation');
+    const id = paramId(req);
+    await db.tx(async (q) => {
+      await q.query('update users set needs_review=false, review_reason=null where id=$1', [id]);
+      await q.query('update suspicious_events set resolved_at=now(), resolved_by=$2 where user_id=$1 and resolved_at is null', [id, req.admin.user_id]);
+      await audit(q, req.admin.user_id, 'participant.approve', 'user:' + id);
+    });
+    return done(reply, '/users/' + id, 'Участие подтверждено');
+  });
+
+  app.get('/suspicious', async (req, reply) => {
+    const flagged = await db.rows('select * from users where needs_review order by id limit 200');
+    const ev = await db.rows('select e.*, u.username, u.first_name, u.last_name from suspicious_events e join users u on u.id=e.user_id order by e.id desc limit 100');
+    return view(req, reply, 'Проверка', html`<div class="top"><div><h1>Проверка участников</h1><span class="mut">Система только отмечает необычную активность. Решение всегда принимает администратор.</span></div></div>
+      <div class="card"><h2>Ждут решения</h2>${flagged.length ? html`<div class="scroll"><table>${flagged.map((u) => html`<tr><td><a href="/users/${u.id}">${name(u)}</a></td><td>${u.review_reason}</td></tr>`)}</table></div>` : html`<p class="mut">Проверять некого.</p>`}</div>
+      <div class="card"><h2>Последние события</h2>${ev.length ? html`<div class="scroll"><table>${ev.map((e) => html`<tr><td>${date(e.created_at)}</td><td><a href="/users/${e.user_id}">${name(e)}</a></td><td>${e.reason}</td><td class="mut">${e.resolved_at ? 'проверено' : ''}</td></tr>`)}</table></div>` : html`<p class="mut">Событий нет.</p>`}</div>`);
+  });
+
+  // ─── рассылки ───
+  app.get('/broadcasts', async (req, reply) => {
+    need(req, 'broadcast');
+    const list = await db.rows(`select b.*, g.title, (select count(*) from jobs j where j.broadcast_id=b.id) total, (select count(*) from jobs j where j.broadcast_id=b.id and j.status='done') sent,
+      (select count(*) from jobs j where j.broadcast_id=b.id and j.status='failed') failed from broadcasts b left join giveaways g on g.id=b.giveaway_id order by b.id desc limit 50`);
+    const gs = await db.rows(`select id, title from giveaways where deleted_at is null and status in ('active','finished','cancelled') order by id desc`);
+    const act = (id: number, a: string, label: string, cls = '') => html`<form method="post" action="/broadcasts/${id}/${a}">${csrf(req)}<button class="${cls}">${label}</button></form>`;
+    return view(req, reply, 'Рассылки', html`<div class="top"><h1>Рассылки</h1></div>
+      <form class="card" method="post" action="/broadcasts">${csrf(req)}<h2>Новая рассылка</h2><label>Получатели<select name="giveaway_id"><option value="">Все пользователи бота</option>${gs.map((g) => html`<option value="${g.id}">Участники: ${g.title}</option>`)}</select></label>
+      <label>Текст<small>Разметка Telegram: &lt;b&gt;, &lt;i&gt;, &lt;a href="…"&gt;. До 4000 символов.</small><textarea name="text" required maxlength="4000"></textarea></label><button>Прислать мне образец</button></form>
+      <div class="card"><h2>История</h2>${list.length ? html`<div class="scroll"><table><tr><th>Дата</th><th>Получатели</th><th>Текст</th><th>Доставлено</th><th></th></tr>${list.map((b) => html`<tr><td>${date(b.created_at)}</td><td>${b.title ?? 'Все'}</td><td class="pre">${b.text.slice(0, 200)}</td><td>${b.status === 'draft' ? 'Черновик' : html`${num(b.sent)} из ${num(b.total)}${b.failed ? html`<br><span class="mut">не доставлено: ${num(b.failed)}</span>` : ''}`}</td>
+      <td>${b.status === 'draft' ? act(b.id, 'start', 'Разослать') : b.status === 'sending' ? act(b.id, 'cancel', 'Остановить', 'bad') : b.status === 'cancelled' ? 'Остановлена' : 'Завершена'}</td></tr>`)}</table></div>` : html`<p class="mut">Рассылок пока не было.</p>`}</div>`, { refresh: list.some((b) => b.status === 'sending') ? 10 : undefined });
+  });
+  app.post('/broadcasts', async (req, reply) => {
+    need(req, 'broadcast');
+    const text = one(body(req).text).replace(/\r/g, '').trim(), gid = one(body(req).giveaway_id);
+    if (!text || text.length > 4000) throw new UserError('Текст рассылки: от 1 до 4000 символов');
+    // образец заодно проверяет разметку: Telegram отклонит ошибочную до массовой отправки
+    try { await bot.api.sendMessage(req.admin.user_id, text, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } }); }
+    catch (e) { if (e instanceof GrammyError) throw new UserError('Telegram не принял сообщение: ' + e.description); throw e; }
+    await db.query('insert into broadcasts (giveaway_id, text, created_by) values ($1,$2,$3)', [gid ? idOf(gid) : null, text, req.admin.user_id]);
+    return done(reply, '/broadcasts', 'Образец отправлен вам в Telegram. Если всё верно, нажмите «Разослать»');
+  });
+  app.post('/broadcasts/:id/start', async (req, reply) => {
+    need(req, 'broadcast');
+    const id = paramId(req);
+    const n = await db.tx(async (q) => {
+      const b = (await q.query(`update broadcasts set status='sending', started_at=now() where id=$1 and status='draft' returning *`, [id])).rows[0];
+      if (!b) throw new UserError('Рассылка уже запущена');
+      const r = await q.query(`insert into jobs (kind, payload, priority, broadcast_id, dedupe_key) select 'broadcast', jsonb_build_object('user_id', u.id), 60, $1::bigint, 'bc:'||$1::bigint||':'||u.id from users u
+        where not u.bot_blocked and ($2::bigint is null or exists (select 1 from participants p where p.user_id=u.id and p.giveaway_id=$2 and p.confirmed_at is not null))`, [id, b.giveaway_id]);
+      await audit(q, req.admin.user_id, 'broadcast.start', 'broadcast:' + id, { recipients: r.rowCount });
+      return r.rowCount ?? 0;
+    });
+    return done(reply, '/broadcasts', `Рассылка запущена, получателей: ${num(n)}`);
+  });
+  app.post('/broadcasts/:id/cancel', async (req, reply) => {
+    need(req, 'broadcast');
+    const id = paramId(req);
+    await db.tx(async (q) => {
+      await q.query(`update broadcasts set status='cancelled' where id=$1 and status='sending'`, [id]);
+      await q.query(`update jobs set status='cancelled', finished_at=now() where broadcast_id=$1 and status='queued'`, [id]);
+      await audit(q, req.admin.user_id, 'broadcast.cancel', 'broadcast:' + id);
+    });
+    return done(reply, '/broadcasts', 'Рассылка остановлена');
+  });
+
+  // ─── только владелец ───
+  app.get('/admins', async (req, reply) => {
+    need(req, 'owner');
+    const list = await db.rows('select * from admins order by active desc, role desc, created_at');
+    const f = (a?: any) => html`<form method="post" action="/admins">${csrf(req)}<div class="two"><label>Telegram ID<input name="user_id" required inputmode="numeric" pattern="\\d+" value="${a?.user_id ?? ''}" ${a ? 'readonly' : ''}></label><label>Имя<input name="name" required maxlength="100" value="${a?.name ?? ''}"></label></div>
+      <label>Роль<select name="role"><option value="admin">Администратор</option><option value="owner" ${a?.role === 'owner' ? 'selected' : ''}>Владелец (полный доступ)</option></select></label>
+      ${Object.entries(PERMISSIONS).map(([k, v]) => html`<label class="chk"><input type="checkbox" name="permissions" value="${k}" ${a?.permissions.includes(k) ? 'checked' : ''}><span>${v}</span></label>`)}
+      <label class="chk"><input type="checkbox" name="active" ${!a || a.active ? 'checked' : ''}><span>Доступ включён</span></label><button>Сохранить</button></form>`;
+    return view(req, reply, 'Администраторы', html`<div class="top"><h1>Администраторы</h1></div><div class="card"><h2>Добавить</h2>${f()}</div>
+      ${list.map((a) => html`<div class="card"><h2>${a.name} ${badge(a.active ? [a.role === 'owner' ? 'Владелец' : 'Администратор', 'ok'] : ['Отключён', 'bad'])}</h2><span class="mut">ID ${a.user_id}${a.role === 'admin' ? `. Права: ${a.permissions.map((p: string) => (PERMISSIONS as any)[p]).join(', ') || 'только просмотр'}` : ''}</span><details><summary>Изменить</summary>${f(a)}</details></div>`)}`);
+  });
+  app.post('/admins', async (req, reply) => {
+    need(req, 'owner');
+    const b = body(req);
+    await saveAdmin(db, req.admin.user_id, cfg.OWNER_IDS, { user_id: idOf(one(b.user_id)), name: one(b.name).trim().slice(0, 100), role: one(b.role) === 'owner' ? 'owner' : 'admin', permissions: many(b.permissions).filter((p) => Object.hasOwn(PERMISSIONS, p)), active: one(b.active) === 'on' });
+    return done(reply, '/admins', 'Сохранено. Администратор входит командой /admin в боте');
+  });
+  app.get('/audit', async (req, reply) => {
+    need(req, 'owner');
+    const page = pageOf(req), rows = await db.rows('select a.*, ad.name from audit_log a left join admins ad on ad.user_id=a.actor_id order by a.id desc limit 51 offset $1', [page * 50]);
+    return view(req, reply, 'Журнал', html`<div class="top"><div><h1>Журнал действий</h1><span class="mut">Записи нельзя изменить или удалить.</span></div></div><div class="card"><div class="scroll"><table><tr><th>Дата</th><th>Кто</th><th>Действие</th><th>Объект</th><th>Подробности</th></tr>
+      ${rows.slice(0, 50).map((r) => html`<tr><td>${date(r.created_at)}</td><td>${r.name ?? r.actor_id ?? 'Система'}</td><td>${r.action}</td><td>${r.target}</td><td><pre>${Object.keys(r.details).length ? JSON.stringify(r.details).slice(0, 600) : ''}</pre></td></tr>`)}</table></div>${pager(page, rows.length > 50 ? page + 2 : page + 1, (p) => '/audit?page=' + p)}</div>`);
+  });
+  app.get('/settings', async (req, reply) => {
+    need(req, 'owner');
+    const s = await getSettings(db);
+    return view(req, reply, 'Настройки', html`<div class="top"><h1>Настройки</h1></div><form class="card" method="post" action="/settings">${csrf(req)}${Object.entries(SETTINGS).map(([k, d]) => html`<label>${d.label}<input type="number" name="${k}" min="0" required value="${(s as any)[k]}"></label>`)}<button>Сохранить</button></form>`);
+  });
+  app.post('/settings', async (req, reply) => {
+    need(req, 'owner');
+    const b = body(req), before = await getSettings(db), s = {} as Settings;
+    for (const k of Object.keys(SETTINGS) as (keyof Settings)[]) {
+      const v = Number(one(b[k]));
+      if (one(b[k]) === '' || !Number.isInteger(v) || v < (k === 'reminder_hours' ? 0 : 1) || v > 1_000_000) throw new UserError('Значения должны быть целыми числами больше нуля');
+      s[k] = v;
+    }
+    await db.tx(async (q) => { await saveSettings(q, s); await audit(q, req.admin.user_id, 'settings.save', null, { before, after: s }); });
+    return done(reply, '/settings', 'Настройки сохранены');
+  });
+}
