@@ -168,7 +168,7 @@ test('модерация: дисквалификация, срок ограни�
   await expect(h.db.query('delete from audit_log')).rejects.toThrow('append-only');
 });
 
-test('рейтинг: сортировка, место, постраничный просмотр', async () => {
+test('порядок по приглашениям в панели; в боте рейтинга нет', async () => {
   const g = await h.giveaway();
   for (const i of [1, 2, 3]) await h.join(i, g);
   let id = 100;
@@ -178,10 +178,11 @@ test('рейтинг: сортировка, место, постраничный
   const all = [...(await leaderboard(h.db, g, 0, 4)).rows, ...(await leaderboard(h.db, g, 1, 4)).rows];
   expect(all).toHaveLength(7);
   for (const r of all) expect(await getRank(h.db, g, r.user_id)).toBe(r.rank);
-  await h.press(1, `r:${g}:0`);
-  expect(h.tg.last(1).text).toContain('🥇 @user2 — 3');
+  await h.press(1, `r:${g}:0`); // кнопка из старого сообщения открывает меню
+  expect(h.tg.last(1).text).toContain('У вас 1 билет');
+  expect(JSON.stringify(h.tg.sent)).not.toMatch(/рейтинг/i);
   await h.press(2, 's:' + g);
-  expect(h.tg.last(2).text).toMatch(/Подтверждённые приглашения: 3[\s\S]*Твои билеты: 4[\s\S]*Место в рейтинге: 1/);
+  expect(h.tg.last(2).text).toMatch(/Подтверждённые приглашения: 3[\s\S]*Твои билеты: 4/);
 });
 
 test('выбор победителей: перепроверка, исключение, протокол, публикация, повтор', async () => {

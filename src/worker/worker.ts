@@ -6,7 +6,7 @@ import { notification } from '../bot/texts.js';
 import { drawStep, failDraw } from '../domain/draw.js';
 import { giveawayAction, getGiveaway } from '../domain/giveaways.js';
 import { claimJobs, enqueue, finishJob, requeueStuck, retryJob, type Job } from '../domain/jobs.js';
-import { getParticipant, getRank } from '../domain/participants.js';
+import { getParticipant } from '../domain/participants.js';
 import { alertChannelProblem, ChannelConfigError, getChannels, refreshSubscription } from '../domain/subscriptions.js';
 import { getSettings } from '../domain/settings.js';
 import { scanFraud } from '../domain/antifraud.js';
@@ -125,7 +125,6 @@ export class Worker {
           data.count = 1 + same.length;
           data.amount = same.reduce((n, r) => n + (r.payload.amount ?? 0), d.amount ?? 0);
         }
-        if (d.type === 'referral_confirmed') data.rank = await getRank(this.db, g.id, d.user_id);
         if (d.type === 'winner') data.prizes = await this.db.rows('select w.place, p.title from winners w join prizes p on p.id = w.prize_id where w.draw_id = $1 and w.user_id = $2 order by w.place', [d.draw_id, d.user_id]);
         if (d.type === 'reminder' && p?.status !== 'active') return;
         return this.send(d.user_id, notification(d.type, g, data, this.cfg.TIMEZONE),

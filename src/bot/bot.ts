@@ -8,14 +8,13 @@ import { createLoginToken, getAdmin } from '../domain/admins.js';
 import { currentWinners } from '../domain/draw.js';
 import { activeGiveaways, getGiveaway, getPrizes, isAccepting } from '../domain/giveaways.js';
 import { enqueue } from '../domain/jobs.js';
-import { getParticipant, getRank, leaderboard, referralStats, register } from '../domain/participants.js';
+import { getParticipant, referralStats, register } from '../domain/participants.js';
 import { alertChannelProblem, applySubscription, ChannelConfigError, getChannels, isMember, refreshSubscription, saveSubscription } from '../domain/subscriptions.js';
 import type { Giveaway } from '../domain/types.js';
 import { esc, RateLimiter } from '../util.js';
 import * as T from './texts.js';
 
 export const ALLOWED_UPDATES = ['message', 'callback_query', 'chat_member', 'my_chat_member'] as const;
-const PAGE = 15;
 type P = NonNullable<Awaited<ReturnType<typeof getParticipant>>>;
 
 export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullable<BotConfig<Context>['botInfo']>) {
@@ -46,7 +45,6 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
     .text('🎁 Текущий розыгрыш', `g:${id}`).row()
     .text('🔗 Моя реферальная ссылка', `l:${id}`).row()
     .text('👥 Мои приглашения', `i:${id}`).text('🎟 Мои билеты', `t:${id}`).row()
-    .text('🏆 Рейтинг участников', `r:${id}:0`).row()
     .text('📊 Моя статистика', `s:${id}`).text('📜 Правила', `u:${id}`);
   const backKb = (id: number) => new InlineKeyboard().text('← Меню', `m:${id}`);
 
@@ -157,7 +155,7 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
 
   priv.callbackQuery('p', async (ctx) => { await showList(ctx); await ctx.answerCallbackQuery(); });
   priv.callbackQuery(/^([mglitrsucj]):(\d{1,15})(?::(\d{1,6}))?$/, async (ctx) => {
-    const kind = ctx.match[1]!, gid = Number(ctx.match[2]), page = Number(ctx.match[3] ?? 0), uid = ctx.from.id;
+    const kind = ctx.match[1]!, gid = Number(ctx.match[2]), uid = ctx.from.id;
     if (kind === 'c' && !checks.allow(uid)) return void await ctx.answerCallbackQuery({ text: 'Подождите несколько секунд и попробуйте снова.' });
     // сразу убираем «часики»; если запрос устарел, это не мешает показать экран
     await ctx.answerCallbackQuery().catch(() => {});
@@ -181,7 +179,8 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
 
     const link = T.refLink(ctx.me.username!, p.code);
     switch (kind) {
-      case 'm': return showMenu(ctx, g, p);
+      case 'm':
+      case 'r': return showMenu(ctx, g, p); // r: кнопка рейтинга в старых сообщениях
       case 'l': return render(ctx, T.linkText(g, link), new InlineKeyboard()
         .copyText('Скопировать ссылку', link).row()
         .url('Отправить друзьям', `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(`Участвуй в розыгрыше «${g.title}»`)}`).row()
@@ -194,15 +193,7 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
           from tickets where giveaway_id = $1 and user_id = $2 and active`, [gid, uid]))!;
         return render(ctx, T.ticketsText(g, p, s.b, s.r), backKb(gid));
       }
-      case 'r': {
-        const b = await leaderboard(db, gid, page, PAGE);
-        const kb = new InlineKeyboard();
-        if (b.page > 0) kb.text('‹ Назад', `r:${gid}:${b.page - 1}`);
-        if (b.pages > 1) kb.text(`${b.page + 1} / ${b.pages}`, `r:${gid}:${b.page}`);
-        if (b.page < b.pages - 1) kb.text('Дальше ›', `r:${gid}:${b.page + 1}`);
-        return render(ctx, T.ratingText(b, uid, await getRank(db, gid, uid), p.confirmed_referrals), kb.row().text('Обновить', `r:${gid}:${b.page}`).text('← Меню', `m:${gid}`));
-      }
-      case 's': return render(ctx, T.statsText(p, await referralStats(db, gid, uid), await getRank(db, gid, uid), link, tz), backKb(gid));
+      case 's': return render(ctx, T.statsText(p, await referralStats(db, gid, uid), link, tz), backKb(gid));
     }
   });
   priv.on('callback_query', (ctx) => ctx.answerCallbackQuery());

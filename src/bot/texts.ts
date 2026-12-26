@@ -76,20 +76,9 @@ export const ticketsText = (g: Giveaway, p: Participant, base: number, ref: numb
 ].join('\n');
 
 const medal = (n: number) => ['🥇', '🥈', '🥉'][n - 1] ?? n + '.';
-export function ratingText(b: { rows: any[]; total: number; page: number; pages: number }, me: number, rank: number | null, my: number) {
-  return ['🏆 <b>Рейтинг участников</b>', '',
-    ...(b.rows.length ? b.rows.map((r) => {
-      const l = `${medal(r.rank)} ${esc(displayName({ ...r, id: undefined }).trim())} — ${r.confirmed_referrals}`;
-      return r.user_id === me ? `<b>${l}</b>` : l;
-    }) : ['Пока никого нет.']),
-    '', ...(rank ? [`Ваше место: <b>${rank}</b> из ${b.total}, приглашений: ${my}`] : []),
-    'Рейтинг не определяет победителей: их выбирают случайно среди всех билетов.',
-  ].join('\n');
-}
-
-export const statsText = (p: Participant, s: { total: number; confirmed: number; pending: number }, rank: number | null, link: string, tz: string) => [
+export const statsText = (p: Participant, s: { total: number; confirmed: number; pending: number }, link: string, tz: string) => [
   '📊 <b>ТВОЙ ПРОФИЛЬ</b>', '', `Количество приглашённых: ${s.total}`, `Подтверждённые приглашения: ${s.confirmed}`,
-  `Неподтверждённые приглашения: ${s.total - s.confirmed}`, `Твои билеты: ${p.tickets}`, `Место в рейтинге: ${rank ?? '—'}`,
+  `Неподтверждённые приглашения: ${s.total - s.confirmed}`, `Твои билеты: ${p.tickets}`,
   `Дата регистрации: ${fmtDate(p.created_at, tz)}`, '', 'Твоя ссылка:', `<code>${esc(link)}</code>`,
 ].join('\n');
 
@@ -115,7 +104,7 @@ export function notification(type: string, g: Giveaway, d: any, tz: string): str
   switch (type) {
     case 'confirmed': return `✅ Подписка найдена, вы участвуете в розыгрыше ${t}!\nВаших билетов: ${d.tickets}`;
     case 'referral_confirmed': return (d.count > 1 ? `🎉 Подтверждено приглашений: ${d.count}\n\n` : `🎉 Приглашение подтверждено: ${esc(d.invitee)}\n\n`) +
-      (d.amount ? `Начислено: +${tickets(d.amount)}\n` : '') + `Всего билетов: ${d.tickets}` + (d.rank ? `\nМесто в рейтинге: ${d.rank}` : '');
+      (d.amount ? `Начислено: +${tickets(d.amount)}\n` : '') + `Всего билетов: ${d.tickets}`;
     case 'referral_revoked': return (d.count > 1 ? `➖ Больше не действует приглашений: ${d.count}. Участники отписались от канала или исключены.` : `➖ Приглашение ${esc(d.invitee)} больше не действует: участник отписался от канала или исключён.`) + `\nВаших билетов: ${d.tickets}`;
     case 'unsubscribed': return `⚠️ Вы отписались от канала, поэтому участие в розыгрыше ${t} приостановлено.\n\nПодпишитесь снова до ${fmtDate(g.ends_at, tz)}, и билеты вернутся.`;
     case 'reminder': return `⏰ Розыгрыш ${t} заканчивается ${fmtDate(g.ends_at, tz)}.\n\nУ вас ${tickets(d.tickets)}. Ещё можно пригласить друзей. Не отписывайтесь от канала до подведения итогов.`;
