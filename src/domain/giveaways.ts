@@ -116,12 +116,14 @@ async function assertReady(q: Q, id: number) {
   if (!r.c) throw new UserError('Укажите обязательный канал');
 }
 
-export type Action = 'launch' | 'unschedule' | 'pause' | 'resume' | 'finish' | 'cancel' | 'delete';
+export type Action = 'launch' | 'unschedule' | 'pause' | 'resume' | 'finish' | 'cancel' | 'delete' | 'restore';
+/** Идущий розыгрыш сначала завершают или отменяют: участники должны узнать, чем он кончился. */
+export const DELETABLE = ['draft', 'scheduled', 'cancelled', 'finished'];
 
 export async function giveawayAction(db: Db, actor: number | null, id: number, action: Action) {
   await db.tx(async (q) => {
     // for update дожидается начислений, которые уже выполняются, и не пускает новые
-    const g = (await q.query<Giveaway>('select * from giveaways where id = $1 and deleted_at is null for update', [id])).rows[0];
+    const g = (await q.query<Giveaway>(`select * from giveaways where id = $1 and deleted_at is ${action === 'restore' ? 'not null' : 'null'} for update`, [id])).rows[0];
     if (!g) throw new UserError('Розыгрыш не найден');
     const need = (...s: string[]) => { if (!s.includes(g.status)) throw new UserError('Действие недоступно в текущем статусе розыгрыша'); };
     let set: string;
@@ -132,7 +134,14 @@ export async function giveawayAction(db: Db, actor: number | null, id: number, a
       case 'resume': need('active'); set = 'is_paused = false'; break;
       case 'finish': need('active'); set = `status = 'finished', finished_at = now(), is_paused = false`; break;
       case 'cancel': need('draft', 'scheduled', 'active'); set = `status = 'cancelled', is_paused = false`; break;
-      case 'delete': need('draft', 'cancelled'); set = 'deleted_at = now()'; break;
+      case 'delete':
+        need(...DELETABLE);
+        if ((await q.query(`select 1 from draws where giveaway_id = $1 and status = 'verifying'`, [id])).rowCount) throw new UserError('Идёт выбор победителей. Дождитесь окончания и удалите розыгрыш');
+        // удаление прервало бы рассылку итогов: часть людей не узнала бы результат
+        if ((await q.query(`select 1 from jobs where kind = 'notify' and status in ('queued','running') and payload->>'giveaway_id' = $1::text and payload->>'type' in ('winner','results') limit 1`, [id])).rowCount) throw new UserError('Участникам ещё отправляются итоги. Подождите несколько минут и удалите розыгрыш');
+        // запланированный возвращается черновиком, чтобы не запуститься сам после восстановления
+        set = `deleted_at = now(), status = case when status = 'scheduled' then 'draft' else status end`; break;
+      case 'restore': set = 'deleted_at = null'; break;
     }
     await q.query(`update giveaways set ${set}, updated_at = now() where id = $1`, [id]);
     await audit(q, actor, 'giveaway.' + action, 'giveaway:' + id, { from: g.status });

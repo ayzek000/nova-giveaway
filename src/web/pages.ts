@@ -4,7 +4,7 @@ import { saveAdmin } from '../domain/admins.js';
 import { createAd, deleteAd, sourceLabel, sourceReport } from '../domain/ads.js';
 import { audit } from '../domain/audit.js';
 import { assignPrize, currentWinners, drawProtocol, startDraw } from '../domain/draw.js';
-import { copyGiveaway, getGiveaway, getPrizes, giveawayAction, isAccepting, publishAnnounce, publishResults, sampleAnnounce, sampleResults, saveGiveaway, type Action, type GiveawayInput } from '../domain/giveaways.js';
+import { DELETABLE, copyGiveaway, getGiveaway, getPrizes, giveawayAction, isAccepting, publishAnnounce, publishResults, sampleAnnounce, sampleResults, saveGiveaway, type Action, type GiveawayInput } from '../domain/giveaways.js';
 import { enqueueBackup } from '../domain/jobs.js';
 import { ban, moderateMany, unban } from '../domain/moderation.js';
 import { checkAll } from '../domain/status.js';
@@ -99,11 +99,19 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
   });
 
   // ─── розыгрыши ───
+  const deleteForm = (req: FastifyRequest, g: { id: number; status: string; undelivered: number }) => html`<details><summary>Удалить</summary><form method="post" action="/giveaways/${g.id}/action">${csrf(req)}<input type="hidden" name="action" value="delete">
+    <label class="chk"><input type="checkbox" name="confirm" value="yes" required><span>Розыгрыш исчезнет из панели и из бота. ${g.undelivered > 0 ? html`<b>Не отмечено выданных призов: ${num(g.undelivered)}.</b> Напоминания победителям прекратятся. ` : ''}Посты в канале останутся, удалите их сами. Вернуть розыгрыш можно в списке «Удалённые».</span></label><button class="bad">Удалить</button></form></details>`;
   app.get('/giveaways', async (req, reply) => {
-    const list = await db.rows<Giveaway & { n: number }>(`select g.*, (select count(*) from participants p where p.giveaway_id = g.id) n from giveaways g where deleted_at is null order by id desc`);
-    return view(req, reply, 'Розыгрыши', html`<div class="top"><h1>Розыгрыши</h1>${can(req.admin, 'giveaways') ? html`<a class="btn" href="/giveaways/new">Создать розыгрыш</a>` : ''}</div>
-      <div class="card">${list.length ? html`<div class="scroll"><table><tr><th>Название</th><th>Статус</th><th>Начало</th><th>Окончание</th><th class="n">Участников</th></tr>
-      ${list.map((g) => html`<tr><td><a href="/giveaways/${g.id}">${g.title}</a></td><td>${gBadge(g)}</td><td>${date(g.starts_at)}</td><td>${date(g.ends_at)}</td><td class="n">${num(g.n)}</td></tr>`)}</table></div>` : html`<p class="mut">Розыгрышей пока нет.</p>`}${help('Что значат статусы', [['Черновик', 'Участники его не видят, менять можно всё.'], ['Запланирован', 'Запущен, но дата начала ещё не наступила. Начнётся сам.'], ['Активен', 'Бот принимает участников и начисляет билеты.'], ['Приостановлен', 'Новые участники и билеты временно не принимаются, накопленные билеты сохраняются. Дата окончания не сдвигается.'], ['Завершён', 'Приём закрыт, можно выбирать победителей и публиковать итоги.'], ['Отменён', 'Закрыт без победителей, вернуть нельзя.']])}</div>`);
+    const owner = req.admin.role === 'owner', trash = owner && one((req.query as any).deleted) === '1';
+    const list = await db.rows<Giveaway & { n: number; undelivered: number; deleted_at: Date | null }>(`select g.*, (select count(*) from participants p where p.giveaway_id = g.id) n,
+      (select count(*) from current_winners w left join prize_claims c using (draw_id, place, user_id) where w.giveaway_id = g.id and c.delivered_at is null) undelivered
+      from giveaways g where (deleted_at is not null) = $1 order by ${trash ? 'deleted_at' : 'id'} desc`, [trash]);
+    const gone = owner ? Number((await db.one('select count(*) n from giveaways where deleted_at is not null'))!.n) : 0;
+    return view(req, reply, trash ? 'Удалённые розыгрыши' : 'Розыгрыши', html`<div class="top"><h1>${trash ? 'Удалённые розыгрыши' : 'Розыгрыши'}</h1><div class="row">${trash ? html`<a class="btn sec" href="/giveaways">Все розыгрыши</a>` : gone ? html`<a class="btn sec" href="/giveaways?deleted=1">Удалённые (${num(gone)})</a>` : ''}${can(req.admin, 'giveaways') && !trash ? html`<a class="btn" href="/giveaways/new">Создать розыгрыш</a>` : ''}</div></div>
+      <div class="card">${list.length ? html`<div class="scroll"><table><tr><th>Название</th><th>Статус</th><th>Начало</th><th>Окончание</th><th class="n">Участников</th>${owner ? html`<th>${trash ? 'Удалён' : 'Действия'}</th>` : ''}</tr>
+      ${list.map((g) => html`<tr><td>${trash ? g.title : html`<a href="/giveaways/${g.id}">${g.title}</a>`}</td><td>${gBadge(g)}</td><td>${date(g.starts_at)}</td><td>${date(g.ends_at)}</td><td class="n">${num(g.n)}</td>${!owner ? '' : trash
+        ? html`<td>${date(g.deleted_at)}<form method="post" action="/giveaways/${g.id}/action">${csrf(req)}<input type="hidden" name="action" value="restore"><button class="sec small">Восстановить</button></form></td>`
+        : html`<td class="del">${DELETABLE.includes(g.status) ? deleteForm(req, g) : html`<span class="mut">Сначала завершите или отмените</span>`}</td>`}</tr>`)}</table></div>` : html`<p class="mut">${trash ? 'Удалённых розыгрышей нет.' : 'Розыгрышей пока нет.'}</p>`}${help('Что значат статусы', [['Черновик', 'Участники его не видят, менять можно всё.'], ['Запланирован', 'Запущен, но дата начала ещё не наступила. Начнётся сам.'], ['Активен', 'Бот принимает участников и начисляет билеты.'], ['Приостановлен', 'Новые участники и билеты временно не принимаются, накопленные билеты сохраняются. Дата окончания не сдвигается.'], ['Завершён', 'Приём закрыт, можно выбирать победителей и публиковать итоги.'], ['Отменён', 'Закрыт без победителей, вернуть нельзя.']])}</div>`);
   });
 
   const parseForm = (b: Record<string, unknown>): GiveawayInput => ({
@@ -277,7 +285,7 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
       <div class="cols"><div class="card"><h2>Условия</h2><dl><dt>Канал</dt><dd>${channels.length ? channels.map((c) => html`<a href="${c.url}" rel="noreferrer">${c.title}</a><br>`) : 'не указан'}</dd><dt>Билетов за участие</dt><dd>${g.base_tickets}</dd><dt>За приглашение</dt><dd>${g.tickets_per_referral}</dd><dt>Бонус</dt><dd>${g.bonus_every ? `ещё ${g.bonus_tickets} за каждые ${g.bonus_every} друзей` : 'нет'}</dd><dt>Призов на человека</dt><dd>${g.one_prize_per_user ? 'не больше одного' : 'без ограничений'}</dd><dt>Срок ответа</dt><dd>${g.claim_hours ? `${g.claim_hours} ч после публикации итогов` : 'без срока'}</dd><dt>Кого засчитывать</dt><dd>${g.referral_new_users_only ? 'только новых для бота' : 'всех приглашённых'}</dd><dt>Призы</dt><dd>${prizes.length ? prizes.map((p) => html`${p.place}. ${p.title}${p.description ? html` <span class="mut">${p.description}</span>` : ''}<br>`) : 'не указаны'}</dd></dl>
         ${mg && g.status === 'active' ? confirmAct('finish', 'Завершить розыгрыш', 'Остановить регистрацию и начисления. Возобновить их будет нельзя.') : ''}
         ${mg && ['draft', 'scheduled', 'active'].includes(g.status) ? confirmAct('cancel', 'Отменить розыгрыш', 'Отменить без выбора победителей. Вернуть розыгрыш будет нельзя.') : ''}
-        ${req.admin.role === 'owner' && ['draft', 'cancelled'].includes(g.status) ? confirmAct('delete', 'Удалить розыгрыш', 'Убрать из панели. Данные останутся в базе.') : ''}</div>
+        ${req.admin.role === 'owner' && DELETABLE.includes(g.status) ? deleteForm(req, { id, status: g.status, undelivered: won.length - given }) : ''}</div>
       <div class="card"><h2>Лучшие по приглашениям</h2>${top.rows.length ? html`<table><tr><th>Место</th><th>Участник</th><th class="n">Приглашений</th></tr>${top.rows.map((r) => html`<tr><td>${r.rank}</td><td><a href="/users/${r.user_id}">${name(r)}</a></td><td class="n">${num(r.confirmed_referrals)}</td></tr>`)}</table>` : html`<p class="mut">Участников пока нет.</p>`}<p><br><a href="/giveaways/${id}/participants">Все участники</a></p></div></div>`, { refresh: running ? 5 : undefined });
   });
 
@@ -333,9 +341,9 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
 
   app.post('/giveaways/:id/action', async (req, reply) => {
     const id = paramId(req), a = one(body(req).action) as Action;
-    const names: Record<Action, string> = { launch: 'Розыгрыш запущен', unschedule: 'Розыгрыш снова в черновиках', pause: 'Розыгрыш приостановлен', resume: 'Розыгрыш возобновлён', finish: 'Розыгрыш завершён, можно выбирать победителей', cancel: 'Розыгрыш отменён', delete: 'Розыгрыш удалён' };
+    const names: Record<Action, string> = { launch: 'Розыгрыш запущен', unschedule: 'Розыгрыш снова в черновиках', pause: 'Розыгрыш приостановлен', resume: 'Розыгрыш возобновлён', finish: 'Розыгрыш завершён, можно выбирать победителей', cancel: 'Розыгрыш отменён', delete: 'Розыгрыш удалён. Вернуть его можно в списке «Удалённые»', restore: 'Розыгрыш восстановлен' };
     if (!Object.hasOwn(names, a)) throw new UserError('Неизвестное действие');
-    need(req, a === 'delete' ? 'owner' : 'giveaways');
+    need(req, a === 'delete' || a === 'restore' ? 'owner' : 'giveaways');
     if (['finish', 'cancel', 'delete'].includes(a) && one(body(req).confirm) !== 'yes') throw new UserError('Действие не подтверждено');
     await giveawayAction(db, req.admin.user_id, id, a);
     return done(reply, a === 'delete' ? '/giveaways' : '/giveaways/' + id, names[a]);
@@ -429,7 +437,7 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
     const u = await db.one(`select u.*, i.username iu, i.first_name ifn, i.last_name iln, a.title ad from users u left join ad_links a on u.source = 'ad:' || a.id left join users i on i.id = u.first_inviter_id where u.id=$1`, [id]);
     if (!u) return view(req, reply, 'Не найдено', html`<h1>Пользователь не найден</h1>`, { status: 404 });
     const [parts, subs, events, invited, history] = await Promise.all([
-      db.rows('select p.*, g.title, l.code from participants p join giveaways g on g.id=p.giveaway_id join referral_links l using (giveaway_id, user_id) where p.user_id=$1 order by p.giveaway_id desc', [id]),
+      db.rows('select p.*, g.title, l.code from participants p join giveaways g on g.id=p.giveaway_id join referral_links l using (giveaway_id, user_id) where p.user_id=$1 and g.deleted_at is null order by p.giveaway_id desc', [id]),
       db.rows('select s.*, (select title from giveaway_channels c where c.chat_id=s.chat_id limit 1) title from subscriptions s where user_id=$1', [id]),
       db.rows('select * from suspicious_events where user_id=$1 order by id desc limit 50', [id]),
       db.rows('select r.*, g.title, u.username, u.first_name, u.last_name from referrals r join users u on u.id=r.invitee_id join giveaways g on g.id=r.giveaway_id where r.inviter_id=$1 order by r.id desc limit 100', [id]),

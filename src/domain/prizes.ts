@@ -110,7 +110,8 @@ export async function expireClaims(db: Db) {
   await db.tx(async (q) => {
     const rows = (await q.query(`update prize_claims c set expired_at = now() from current_winners w
       where c.draw_id = w.draw_id and c.place = w.place and c.user_id = w.user_id
-        and c.responded_at is null and c.delivered_at is null and c.expired_at is null and c.deadline_at <= now() returning w.giveaway_id, w.place`)).rows;
+        and c.responded_at is null and c.delivered_at is null and c.expired_at is null and c.deadline_at <= now()
+        and exists (select 1 from giveaways g where g.id = w.giveaway_id and g.deleted_at is null) returning w.giveaway_id, w.place`)).rows;
     for (const id of new Set(rows.map((r) => r.giveaway_id as number)))
       await enqueue(q, 'admin_alert', { type: 'draw_expired', giveaway_id: id, places: rows.filter((r) => r.giveaway_id === id).map((r) => r.place).sort((a, b) => a - b) }, { priority: 1 });
   });
@@ -122,6 +123,7 @@ export async function remindClaims(db: Db, hours: number) {
   await db.query(`with due as (update prize_claims c set reminded_at = now() from current_winners w
       where c.draw_id = w.draw_id and c.place = w.place and c.user_id = w.user_id
         and c.responded_at is null and c.delivered_at is null and c.expired_at is null and c.reminded_at is null
+        and exists (select 1 from giveaways g where g.id = w.giveaway_id and g.deleted_at is null)
         and c.deadline_at > now() and now() >= c.deadline_at - least(make_interval(hours => $1), (c.deadline_at - c.created_at) / 2)
       returning w.giveaway_id, w.draw_id, w.user_id)
     insert into jobs (kind, payload, priority) select distinct 'notify',

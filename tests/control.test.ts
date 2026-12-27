@@ -1,7 +1,7 @@
 import { afterAll, beforeEach, expect, test } from 'vitest';
 import { createLoginToken, saveAdmin } from '../src/domain/admins.js';
 import { createBackup, restoreBackup } from '../src/domain/backup.js';
-import { giveawayAction } from '../src/domain/giveaways.js';
+import { giveawayAction, publishResults } from '../src/domain/giveaways.js';
 import { ban, moderateMany, unban } from '../src/domain/moderation.js';
 import { Db } from '../src/db.js';
 import { migrate } from '../src/migrate.js';
@@ -94,6 +94,44 @@ test('панель: поиск, выгрузка, массовое действ�
   h.tg.fail = (m) => (m === 'getChatMember' ? { code: 400, description: 'Bad Request: chat not found' } : undefined);
   expect((await s.get('/status')).body).toContain('Есть ошибки');
   expect((await s.get('/')).body).toContain('Требует внимания');
+});
+
+test('удаление и восстановление розыгрыша', async () => {
+  const s = await signIn(OWNER), g = await h.giveaway({ title: 'Лишний' });
+  for (const i of [1, 2, 3]) await h.join(i, g);
+  const act = (action: string, confirm = 'yes') => s.post(`/giveaways/${g}/action`, { action, confirm });
+  const row = () => h.db.one('select status, deleted_at is not null gone from giveaways where id = $1', [g]);
+  await act('delete');
+  expect(await row()).toMatchObject({ status: 'active', gone: false }); // идущий удалить нельзя
+  await act('finish');
+  await s.post(`/giveaways/${g}/draw`, { confirm: 'yes' }); await act('delete');
+  expect((await row())!.gone).toBe(false); // идёт выбор победителей
+  await h.worker.drain();
+  await publishResults(h.db, h.bot.api, OWNER, g); await act('delete');
+  expect((await row())!.gone).toBe(false); // итоги ещё рассылаются
+  await h.worker.drain();
+  await act('delete', '');
+  expect((await row())!.gone).toBe(false); // без подтверждения
+  expect((await s.get('/giveaways')).body).toContain('Не отмечено выданных призов: 2');
+  await act('delete');
+  expect((await row())!.gone).toBe(true);
+  for (const u of ['/', '/giveaways', '/users/1']) expect((await s.get(u)).body, u).not.toContain('Лишний');
+  expect((await s.get('/giveaways?deleted=1')).body).toContain('Лишний');
+  await h.db.query(`update prize_claims set deadline_at = now() - interval '1 hour'`);
+  await h.worker.schedule();
+  expect(await h.db.rows('select 1 from prize_claims where expired_at is not null')).toHaveLength(0);
+  await act('restore');
+  expect(await row()).toMatchObject({ status: 'finished', gone: false });
+  await h.worker.schedule();
+  expect(await h.db.rows('select 1 from prize_claims where expired_at is not null')).toHaveLength(2);
+  // запланированный возвращается черновиком и не запускается сам
+  await h.db.query(`update giveaways set status = 'scheduled' where id = $1`, [g]);
+  await act('delete'); await act('restore'); await h.worker.schedule();
+  expect((await row())!.status).toBe('draft');
+  await saveAdmin(h.db, OWNER, [OWNER], { user_id: 902, name: 'Помощник', role: 'admin', permissions: ['giveaways'], active: true });
+  const m = await signIn(902);
+  for (const action of ['delete', 'restore']) expect((await m.post(`/giveaways/${g}/action`, { action, confirm: 'yes' })).statusCode).toBe(403);
+  expect((await m.get('/giveaways?deleted=1')).body).not.toContain('Удалённые');
 });
 
 test('новые действия закрыты без прав', async () => {

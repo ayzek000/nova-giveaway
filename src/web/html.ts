@@ -41,7 +41,7 @@ tbody tr:has(td):hover{background:color-mix(in srgb,var(--soft) 45%,transparent)
 .chart div{position:relative;flex:1;display:flex;align-items:flex-end;justify-content:center;padding:0 1px;outline-offset:-2px}.chart i{width:100%;max-width:24px;background:var(--acc);border-radius:4px 4px 0 0}.chart div:hover i,.chart div:focus i{filter:brightness(1.15)}
 .chart div:hover:after,.chart div:focus:after{content:attr(data-tip);position:absolute;z-index:2;bottom:100%;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--card);border-radius:7px;padding:5px 9px;font-size:13px;white-space:nowrap;pointer-events:none}.chart div:first-child:after{left:0!important;transform:none!important}.chart div:last-child:after{left:auto!important;right:0;transform:none!important}
 .days{display:flex;color:var(--mut);font-size:12px;padding-top:5px}.days span{flex:1;text-align:center;white-space:nowrap}@media(max-width:640px){.days span:nth-last-child(even){visibility:hidden}.days span{width:0}}
-.filters{align-items:center;margin-bottom:14px}.filters input,.filters select{width:auto!important;margin:0!important}.filters input{flex:1 1 160px;min-width:120px}td.ck,th.ck{width:30px}td.ck input,th.ck input{margin:4px 0 0}`;
+.filters{align-items:center;margin-bottom:14px}.filters input,.filters select{width:auto!important;margin:0!important}.filters input{flex:1 1 160px;min-width:120px}td.del{min-width:190px;max-width:330px}td.ck,th.ck{width:30px}td.ck input,th.ck input{margin:4px 0 0}`;
 
 const ICONS: Record<string, string> = {
   '/': 'M3 12l9-8 9 8M5 10v10h5v-6h4v6h5V10', '/giveaways': 'M4 11h16v9H4zM3 7h18v4H3zM12 7v13M12 7c-5 0-5-5-2-4 1 .4 2 2 2 4c0-2 1-3.600 2-4 3-1 3 4-2 4',
