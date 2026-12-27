@@ -136,8 +136,7 @@ export function resultsText(g: Giveaway, winners: any[], contact: string | null)
   const d = winners[0];
   return [`🏆 <b>Итоги розыгрыша «${esc(g.title)}»</b>`, '', ...winners.map((w) =>
     `${medal(w.place)} ${winnerTag(w)} — ${esc(w.prize)}${g.assignment?.place === w.place && g.assignment?.user_id === w.user_id ? " (выбор организатора)" : ""}`),
-    '', 'Поздравляем победителей!', '', `Участников: ${d.entries_count}, билетов: ${d.total_tickets}`,
-    `Контрольная сумма списка билетов: <code>${d.entries_hash}</code>`].join('\n') + scamNote(contact);
+    '', 'Поздравляем победителей!', '', `Участников: ${d.entries_count}, билетов: ${d.total_tickets}`].join('\n') + scamNote(contact);
 }
 
 export const respondedText = (g: Giveaway, prizes: { place: number; title: string }[], contact: string | null) => [
