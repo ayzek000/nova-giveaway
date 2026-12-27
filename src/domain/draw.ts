@@ -2,11 +2,36 @@ import { randomBytes } from 'node:crypto';
 import type { Api } from 'grammy';
 import type { Db } from '../db.js';
 import { mapLimit, type Pacer } from '../util.js';
-import { ALGORITHM_VERSION, hashEntries, pickWinners, type Entry } from './algorithm.js';
+import { ALGORITHM_VERSION, ASSIGNED_VERSION, hashEntries, pickWinners, type Entry } from './algorithm.js';
 import { audit } from './audit.js';
 import { enqueue } from './jobs.js';
 import { ChannelConfigError, getChannels, refreshSubscription } from './subscriptions.js';
 import { UserError, type Giveaway } from './types.js';
+
+export async function assignPrize(db: Db, gid: number, actor: number, target: string, place: number | null) {
+  await db.tx(async (q) => {
+    const g = (await q.query(`select assignment from giveaways where id=$1 and deleted_at is null
+      and status='active' and ends_at > clock_timestamp() for update`, [gid])).rows[0];
+    if (!g) throw new UserError('Назначение доступно только до окончания активного розыгрыша');
+    let assignment = null;
+    if (place !== null) {
+      if (!Number.isInteger(place) || place < 1 || place > 100 ||
+          !(await q.query('select 1 from prizes where giveaway_id=$1 and place=$2', [gid, place])).rowCount)
+        throw new UserError('Выберите призовое место');
+      const key = target.trim();
+      if (!key) throw new UserError('Укажите участника');
+      const matches = (await q.query(`select u.id, p.status, p.tickets from participants p join users u on u.id=p.user_id
+        where p.giveaway_id=$1 and (u.id::text=$2 or lower('@' || u.username)=lower($2))`, [gid, key])).rows;
+      if (matches.length !== 1) throw new UserError('Участник не найден или имя неоднозначно. Укажите Telegram ID');
+      const user = matches[0]!;
+      if (user.status !== 'active' || !user.tickets) throw new UserError('Нужен активный участник с билетами');
+      assignment = { place, user_id: user.id };
+    }
+    const saved = await q.query('update giveaways set assignment=$2, updated_at=now() where id=$1 and ends_at > clock_timestamp()', [gid, assignment]);
+    if (!saved.rowCount) throw new UserError('Розыгрыш окончен');
+    await audit(q, actor, 'giveaway.assignment', 'giveaway:' + gid, { before: g.assignment, assignment });
+  });
+}
 
 /** Начинает выбор победителей. Сам выбор идёт в фоне: сначала перепроверка всех подписок. */
 export async function startDraw(db: Db, giveawayId: number, actor: number, reason: string): Promise<number> {
@@ -20,9 +45,9 @@ export async function startDraw(db: Db, giveawayId: number, actor: number, reaso
     if (isRepeat && (await q.query('select 1 from current_winners join prize_claims using (draw_id, place, user_id) where giveaway_id = $1 and delivered_at is not null limit 1', [giveawayId])).rowCount)
       throw new UserError('Часть призов уже выдана. Замените только нужных победителей или снимите отметки о выдаче');
     if (isRepeat && reason.trim().length < 5) throw new UserError('Для повторного выбора укажите причину');
-    const id = (await q.query(`insert into draws (giveaway_id, draw_no, algorithm_version, reason, started_by)
-      values ($1,$2,$3,$4,$5) returning id`,
-      [giveawayId, (prev.at(-1)?.draw_no ?? 0) + 1, ALGORITHM_VERSION, reason.trim() || null, actor])).rows[0].id;
+    const id = (await q.query(`insert into draws (giveaway_id, draw_no, algorithm_version, reason, started_by, assignment)
+      values ($1,$2,$3,$4,$5,$6) returning id`,
+      [giveawayId, (prev.at(-1)?.draw_no ?? 0) + 1, g.assignment ? ASSIGNED_VERSION : ALGORITHM_VERSION, reason.trim() || null, actor, g.assignment])).rows[0].id;
     await audit(q, actor, isRepeat ? 'draw.repeat' : 'draw.start', 'giveaway:' + giveawayId, { draw_id: id, reason });
     await enqueue(q, 'draw_step', { draw_id: id }, { priority: 5 });
     return id;
@@ -86,7 +111,7 @@ export async function finalizeDraw(db: Db, drawId: number, seed = randomBytes(32
       await audit(q, null, 'draw.failed', 'giveaway:' + gid, { draw_id: drawId, error: 'no entries' });
       return;
     }
-    const winners = pickWinners({ seed, giveawayId: gid, drawNo: d.draw_no, entries, places: prizes.length, onePrizePerUser: g.one_prize_per_user });
+    const winners = pickWinners({ seed, assignment: d.assignment, giveawayId: gid, drawNo: d.draw_no, entries, places: prizes.length, onePrizePerUser: g.one_prize_per_user });
     await q.query(`update draws set status = 'superseded' where giveaway_id = $1 and status = 'completed'`, [gid]);
     await q.query(`insert into draw_entries (draw_id, user_id, tickets) select $1, * from unnest($2::bigint[], $3::int[])`,
       [drawId, entries.map((e) => e.user_id), entries.map((e) => e.tickets)]);
@@ -119,7 +144,7 @@ export async function drawProtocol(db: Db, drawId: number) {
   const d = await db.one('select * from draws where id = $1', [drawId]);
   if (!d || !d.seed) return null;
   return {
-    algorithm_version: d.algorithm_version, giveaway_id: d.giveaway_id, draw_id: d.id, draw_no: d.draw_no, status: d.status,
+    algorithm_version: d.algorithm_version, assignment: d.assignment, giveaway_id: d.giveaway_id, draw_id: d.id, draw_no: d.draw_no, status: d.status,
     started_at: d.started_at, completed_at: d.completed_at, reason: d.reason, seed: d.seed, entries_hash: d.entries_hash,
     one_prize_per_user: d.one_prize_per_user, total_tickets: d.total_tickets,
     places: (await db.one('select count(*) n from prizes where giveaway_id = $1', [d.giveaway_id]))!.n,

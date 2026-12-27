@@ -24,3 +24,9 @@ test('без повторов победителей, даже если приз
 test('с разрешёнными повторами заполняются все места', () => {
   expect(pickWinners({ ...base, seed: 'cd'.repeat(32), entries, places: 10, onePrizePerUser: false })).toHaveLength(10);
 });
+
+test('назначение на позднее место при нехватке участников и при потере билетов', () => {
+  const options = { ...base, seed: 'ab'.repeat(32), entries: entries.slice(0, 1), places: 3 };
+  expect(pickWinners({ ...options, assignment: { place: 3, user_id: 1 } })).toEqual([{ place: 3, user_id: 1, tickets: 1 }]);
+  expect(pickWinners({ ...options, assignment: { place: 1, user_id: 2 } })).toEqual([{ place: 1, user_id: 1, tickets: 1 }]);
+});

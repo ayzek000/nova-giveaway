@@ -1,5 +1,7 @@
 export type GiveawayStatus = 'draft' | 'scheduled' | 'active' | 'finished' | 'cancelled';
+export interface Assignment { place: number; user_id: number }
 export interface Giveaway {
+  assignment?: Assignment | null;
   id: number; title: string; description: string; rules: string; banner: string | null;
   starts_at: Date; ends_at: Date; status: GiveawayStatus; is_paused: boolean;
   base_tickets: number; tickets_per_referral: number; one_prize_per_user: boolean; referral_new_users_only: boolean;

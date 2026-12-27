@@ -21,8 +21,12 @@ export const statusNote = (g: Giveaway) =>
   g.status === 'finished' ? '🏁 Розыгрыш завершён' : g.status === 'cancelled' ? '❌ Розыгрыш отменён'
     : g.is_paused ? '⏸ Розыгрыш приостановлен' : g.ends_at <= new Date() ? '🏁 Приём участников закончен' : '';
 
+const organizerNote = (g: Giveaway) => g.assignment
+  ? [`📌 ${g.assignment.place} место — выбор организатора. Если у назначенного участника нет действующих билетов, место разыгрывается случайно.`]
+  : [];
+
 export function giveawayText(g: Giveaway, prizes: Prize[], tz: string, winners: any[] = []) {
-  const lines = [`🎁 <b>${esc(g.title)}</b>`];
+  const lines = [`🎁 <b>${esc(g.title)}</b>`, ...organizerNote(g)];
   if (statusNote(g)) lines.push(statusNote(g));
   if (g.description) lines.push('', esc(g.description));
   if (prizes.length) {
@@ -38,7 +42,7 @@ export function giveawayText(g: Giveaway, prizes: Prize[], tz: string, winners: 
 /** Пост в канал. Если текст длиннее лимита, сначала сокращается описание, затем список призов. */
 export function announceText(g: Giveaway, prizes: Prize[], channels: Channel[], tz: string, limit: number): string {
   const build = (description: string, shown: number) => [
-    `🎁 <b>${esc(g.title)}</b>`, ...(description ? ['', esc(description)] : []),
+    `🎁 <b>${esc(g.title)}</b>`, ...organizerNote(g), ...(description ? ['', esc(description)] : []),
     '', '<b>Призы</b>', ...prizes.slice(0, shown).map((p) => `${medal(p.place)} ${esc(p.title.slice(0, 100))}`), ...(prizes.length > shown ? [`…и ещё ${prizes.length - shown}`] : []),
     '', '<b>Как участвовать</b>',
     `1. Подпишитесь на ${channels.length > 1 ? 'каналы' : 'канал'} ${channels.map((c) => `<a href="${esc(c.url)}">${esc(c.title)}</a>`).join(', ')}`,
@@ -62,16 +66,16 @@ export function subscribeText(g: Giveaway, channels: Channel[], retry = false) {
   const what = channels.length > 1 ? `каналы ${names}` : `канал ${names}`;
   return retry
     ? `Подписка пока не найдена.\n\nПодпишитесь на ${what} и нажмите «Проверить подписку» ещё раз.`
-    : `🎁 <b>${esc(g.title)}</b>\n\nЧтобы участвовать, подпишитесь на ${what}, затем нажмите «Проверить подписку».`;
+    : `🎁 <b>${esc(g.title)}</b>${g.assignment ? '\n' + organizerNote(g)[0] : ''}\n\nЧтобы участвовать, подпишитесь на ${what}, затем нажмите «Проверить подписку».`;
 }
 
 export function menuText(g: Giveaway, p: Participant, tz: string, welcome = false) {
   const note = statusNote(g);
   return [
     welcome ? `✅ <b>Вы участвуете!</b>\n${esc(g.title)}` : `🎁 <b>${esc(g.title)}</b>`,
-    ...(note ? [note] : []), '',
+    ...organizerNote(g), ...(note ? [note] : []), '',
     `🎟 У вас ${tickets(p.tickets)}`, `📅 До ${fmtDate(g.ends_at, tz)}`,
-    ...(!note && g.tickets_per_referral ? ['', `Каждый подтверждённый друг: +${tickets(g.tickets_per_referral)}. Больше билетов — выше шанс выиграть.`] : []),
+    ...(!note && g.tickets_per_referral ? ['', `Каждый подтверждённый друг: +${tickets(g.tickets_per_referral)}. Больше билетов — выше шанс при случайном выборе.`] : []),
   ].join('\n');
 }
 
@@ -92,7 +96,7 @@ export function invitesText(s: { total: number; confirmed: number; pending: numb
 
 export const ticketsText = (g: Giveaway, p: Participant, base: number, ref: number) => [
   '🎟 <b>Мои билеты</b>', '', `Действующих билетов: <b>${p.tickets}</b>`, `За участие: ${base}`, `За приглашения: ${ref}`, '',
-  'Каждый билет имеет равный шанс при выборе победителей.',
+  ...organizerNote(g), 'При случайном выборе у каждого допущенного билета равный шанс.',
   'Если приглашённый отпишется от канала, билет за него перестаёт действовать.',
 ].join('\n');
 
@@ -108,7 +112,7 @@ export const rulesText = (g: Giveaway) => [
   `• За участие: ${tickets(g.base_tickets)}, за каждого подтверждённого друга: +${g.tickets_per_referral}.`,
   g.referral_new_users_only ? '• Засчитываются только те, кто раньше не участвовал в розыгрышах бота.' : '• Каждый приглашённый засчитывается один раз за розыгрыш.',
   '• Подписка на канал нужна до подведения итогов. Без неё билеты не действуют.',
-  '• Победителей выбирают случайно, каждый билет имеет равный шанс.',
+  ...organizerNote(g), '• Свободные места разыгрываются случайно. У каждого допущенного билета равный шанс.',
   g.one_prize_per_user ? '• Один участник получает не больше одного приза.' : '• Один участник может получить несколько призов.',
   ...(g.claim_hours ? [`• Победитель должен ответить боту в течение ${g.claim_hours} ч после сообщения о выигрыше, иначе приз может перейти другому участнику.`] : []),
 ].join('\n');
@@ -117,7 +121,7 @@ const winnerTag = (w: any) => w.username ? '@' + esc(w.username) : `<a href="tg:
 export function resultsText(g: Giveaway, winners: any[]) {
   const d = winners[0];
   return [`🏆 <b>Итоги розыгрыша «${esc(g.title)}»</b>`, '', ...winners.map((w) =>
-    `${medal(w.place)} ${winnerTag(w)} — ${esc(w.prize)}`),
+    `${medal(w.place)} ${winnerTag(w)} — ${esc(w.prize)}${g.assignment?.place === w.place && g.assignment?.user_id === w.user_id ? " (выбор организатора)" : ""}`),
     '', 'Поздравляем победителей!', '', `Участников: ${d.entries_count}, билетов: ${d.total_tickets}`,
     `Контрольная сумма списка билетов: <code>${d.entries_hash}</code>`].join('\n');
 }
