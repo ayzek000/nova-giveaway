@@ -67,7 +67,7 @@ export async function setup() {
     p: async (gid: number, id: number) => (await db.one('select * from participants where giveaway_id=$1 and user_id=$2', [gid, id]))!,
     giveaway: async (o: Partial<GiveawayInput> = {}, launch = true) => {
       const t = (d: number) => new Intl.DateTimeFormat('sv-SE', { timeZone: cfg.TIMEZONE, dateStyle: 'short', timeStyle: 'short' }).format(new Date(Date.now() + d * 864e5)).replace(' ', 'T');
-      const id = await saveGiveaway(db, bot.api, botInfo.id, cfg.TIMEZONE, OWNER, null, { title: 'Тест', description: '', rules: '', banner: null, starts_at: t(-1), ends_at: t(7), channels: ['@novadonat'], prizes: [{ title: 'Приз 1', description: '' }, { title: 'Приз 2', description: '' }], base_tickets: 1, tickets_per_referral: 1, bonus_every: 0, bonus_tickets: 0, one_prize_per_user: true, referral_new_users_only: true, claim_hours: 48, ...o });
+      const id = await saveGiveaway(db, bot.api, botInfo.id, cfg.TIMEZONE, OWNER, null, { title: 'Тест', description: '', rules: '', banner: null, starts_at: t(-1), ends_at: t(7), channels: ['@novadonat'], prizes: [{ title: 'Приз 1', description: '' }, { title: 'Приз 2', description: '' }], base_tickets: 1, tickets_per_referral: 1, bonus_every: 0, bonus_tickets: 0, one_prize_per_user: true, referral_new_users_only: true, referral_new_subs_only: true, claim_hours: 48, ...o });
       if (launch) await giveawayAction(db, OWNER, id, 'launch');
       return id;
     },

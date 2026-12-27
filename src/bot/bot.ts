@@ -12,7 +12,7 @@ import { enqueue } from '../domain/jobs.js';
 import { getContact } from '../domain/settings.js';
 import { respond } from '../domain/prizes.js';
 import { getParticipant, referralStats, register } from '../domain/participants.js';
-import { alertChannelProblem, applySubscription, ChannelConfigError, getChannels, isMember, refreshSubscription, saveSubscription } from '../domain/subscriptions.js';
+import { noteEntry, alertChannelProblem, applySubscription, ChannelConfigError, getChannels, isMember, refreshSubscription, saveSubscription } from '../domain/subscriptions.js';
 import type { Giveaway } from '../domain/types.js';
 import { esc, RateLimiter } from '../util.js';
 import * as T from './texts.js';
@@ -54,8 +54,8 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
   async function askSubscribe(ctx: Context, g: Giveaway, retry = false) {
     const channels = await getChannels(db, g.id);
     const kb = new InlineKeyboard();
-    for (const c of channels) kb.url(channels.length > 1 ? `Подписаться: ${c.title}` : 'Подписаться на канал', c.url).row();
-    kb.text('Проверить подписку', `c:${g.id}`).row().text('📜 Правила', `u:${g.id}`);
+    for (const c of channels) kb.url(channels.length > 1 ? `📢 Подписаться: ${c.title}` : '📢 Подписаться на канал', c.url).row();
+    kb.text('✅ Проверить подписку', `c:${g.id}`).row().text('📜 Правила', `u:${g.id}`);
     await render(ctx, T.subscribeText(g, channels, retry), kb, retry || ctx.callbackQuery ? null : g.banner);
   }
 
@@ -129,7 +129,10 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
       join giveaways g on g.id = p.giveaway_id where c.chat_id = $1 and p.user_id = $2 and g.status in ('active','finished')`, [upd.chat.id, uid]);
     if (!list.length) return;
     await saveSubscription(db, uid, upd.chat.id, member);
+    const changed = isMember(upd.old_chat_member) !== member;
     for (const { giveaway_id } of list) {
+      // вступил сейчас: до этого подписан не был; вышел: значит, был подписан раньше
+      if (changed) await noteEntry(db, giveaway_id, uid, member);
       if (!member) { await applySubscription(db, giveaway_id, uid, false); continue; }
       const { result } = await refreshSubscription(db, ctx.api, giveaway_id, uid);
       if (result?.first) await enqueue(db, 'notify', { type: 'confirmed', user_id: uid, giveaway_id }, { dedupe: `confirmed:${giveaway_id}:${uid}`, priority: 5 });

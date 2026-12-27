@@ -8,7 +8,7 @@ import { mapLimit, sleep } from '../src/util.js';
 const USERS = 10_000, CONCURRENT = 1_000;
 const h = await setup();
 h.bot.api.config.use(async (prev, m, p, s) => { await sleep(80); return prev(m, p, s); });
-const g = await h.giveaway();
+const g = await h.giveaway({ referral_new_subs_only: false });
 const inviters = Array.from({ length: 200 }, (_, i) => i + 1);
 for (const i of inviters) await h.join(i, g);
 const codes = (await h.db.rows('select code from referral_links')).map((r) => r.code as string);

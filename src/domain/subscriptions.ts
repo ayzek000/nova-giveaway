@@ -45,8 +45,13 @@ export async function applySubscription(db: Db, giveawayId: number, userId: numb
   return (await db.one('select set_subscription($1,$2,$3) r', [giveawayId, userId, subscribed]))!.r;
 }
 
+/** Был ли приглашённый новым для канала. Вызывать до зачёта подписки. */
+export const noteEntry = (db: Db, giveawayId: number, userId: number, fresh: boolean) =>
+  db.query('select note_entry($1,$2,$3)', [giveawayId, userId, fresh]);
+
 export async function refreshSubscription(db: Db, api: Api, giveawayId: number, userId: number, channels?: Channel[]) {
   const member = await checkMembership(db, api, userId, channels ?? await getChannels(db, giveawayId));
+  await noteEntry(db, giveawayId, userId, !member);
   return { member, result: await applySubscription(db, giveawayId, userId, member) };
 }
 

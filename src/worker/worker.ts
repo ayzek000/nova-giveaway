@@ -24,7 +24,7 @@ type Button = { text: string; callback_data: string } | { text: string; url: str
 /** Лимит Telegram на файл от бота 50 МБ. */
 const MAX_FILE = 49 * 1024 * 1024;
 /** Уведомления о приглашениях приходят пачками; в один чат Telegram пускает ~1 сообщение в секунду. */
-const MERGED = new Set(['referral_confirmed', 'referral_revoked']);
+const MERGED = new Set(['referral_confirmed', 'referral_revoked', 'referral_rejected']);
 const MERGE_GAP_MS = 3000;
 
 /** Фоновые задачи: очередь сообщений, перепроверка подписок, расписание. Запускать в одном экземпляре. */

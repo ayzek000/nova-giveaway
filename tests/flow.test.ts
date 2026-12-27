@@ -14,7 +14,7 @@ afterAll(() => h.db.close());
 test('без подписки участие не подтверждается и билетов нет', async () => {
   const g = await h.giveaway();
   await h.start(1);
-  expect(h.tg.last(1).text).toContain('подпишитесь');
+  expect(h.tg.last(1).text).toContain('Подпишитесь');
   await h.press(1, 'c:' + g);
   expect(h.tg.last(1).text).toContain('не найдена');
   expect(await h.p(g, 1)).toMatchObject({ status: 'pending', tickets: 0 });
@@ -43,8 +43,10 @@ test('одновременные запросы не дают двойного �
   const g = await h.giveaway();
   await h.join(1, g);
   const code = await h.code(g, 1);
-  for (let i = 2; i <= 41; i++) h.tg.members.add(i);
-  await Promise.all(Array.from({ length: 40 }, (_, i) => i + 2).flatMap((id) => [h.start(id, code), h.start(id, code), h.start(id, code)]));
+  const ids = Array.from({ length: 40 }, (_, i) => i + 2);
+  await Promise.all(ids.flatMap((id) => [h.start(id, code), h.start(id, code), h.start(id, code)]));
+  expect(await h.p(g, 1)).toMatchObject({ tickets: 1, confirmed_referrals: 0 });
+  await Promise.all(ids.flatMap((id) => [h.membership(id, true), h.start(id, code), h.press(id, 'c:' + g)]));
   expect(await h.p(g, 1)).toMatchObject({ tickets: 41, confirmed_referrals: 40 });
   expect((await h.db.one('select count(*) n from tickets where kind=$1', ['base']))!.n).toBe(41);
   expect(await h.consistent()).toBe(true);
