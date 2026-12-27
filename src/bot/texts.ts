@@ -30,19 +30,12 @@ export const statusNote = (g: Giveaway) =>
   g.status === 'finished' ? t('status_finished') || 'Розыгрыш завершён' : g.status === 'cancelled' ? t('status_cancelled') || 'Розыгрыш отменён'
     : g.is_paused ? t('status_paused') || 'Розыгрыш приостановлен' : g.ends_at <= new Date() ? t('status_ended') || 'Приём участников закончен' : '';
 
-const organizerNote = (g: Giveaway) => g.assignment
-  ? `📌 ${g.assignment.place} место — выбор организатора. Если у назначенного участника нет действующих билетов, место разыгрывается случайно.` : '';
-/** Участники всегда видят заметку о выборе организатора, даже если подстановку убрали из текста. */
-const withOrganizer = (g: Giveaway, text: string) => {
-  const note = organizerNote(g);
-  return !note || text.includes(note) ? text : text.replace(/\n|$/, (m) => '\n' + note + m);
-};
 const medal = (n: number) => ['🥇', '🥈', '🥉'][n - 1] ?? n + '.';
 const paid = (g: Giveaway) => g.tickets_per_referral > 0 || hasBonus(g);
 const scam = (contact: string | null) => contact ? t('scam', { админ: esc(contact) }) : '';
 const channelNames = (channels: Channel[]) => (channels.length > 1 ? 'каналы ' : 'канал ') + channels.map((c) => `«${esc(c.title)}»`).join(', ');
 const base = (g: Giveaway, tz: string) => ({
-  название: esc(g.title), дата: fmtDate(g.ends_at, tz), организатор: organizerNote(g), статус: statusNote(g),
+  название: esc(g.title), дата: fmtDate(g.ends_at, tz), организатор: '', статус: statusNote(g),
   за_участие: g.base_tickets ? tickets(g.base_tickets) : '', за_друга: g.tickets_per_referral ? tickets(g.tickets_per_referral) : '', бонус: hasBonus(g) ? bonus(g) : '',
   награда: rewards(g), кто_считается: paid(g) && g.referral_new_subs_only ? t('who_counts') : '', без_друзей: g.base_tickets ? '' : t('no_base'),
 });
@@ -60,14 +53,14 @@ function fit(g: Giveaway, prizes: Prize[], limit: number, build: (description: s
 
 export function giveawayText(g: Giveaway, prizes: Prize[], tz: string, winners: any[] = []) {
   const won = g.results_published_at && winners.length ? t('winners_block', { список: winners.slice(0, 20).map(winnerLine).join('\n') }) : '';
-  return fit(g, prizes, 4000, (d, shown) => withOrganizer(g, t(statusNote(g) ? 'giveaway_closed' : 'giveaway',
-    { ...base(g, tz), описание: esc(d), призы: prizeList(prizes, shown, true), победители: won })));
+  return fit(g, prizes, 4000, (d, shown) => t(statusNote(g) ? 'giveaway_closed' : 'giveaway',
+    { ...base(g, tz), описание: esc(d), призы: prizeList(prizes, shown, true), победители: won }));
 }
 
 /** Пост в канал. */
 export const announceText = (g: Giveaway, prizes: Prize[], channels: Channel[], tz: string, limit: number) =>
-  fit(g, prizes, limit, (d, shown) => withOrganizer(g, t('announce', { ...base(g, tz), описание: esc(d), призы: prizeList(prizes, shown, false),
-    канал: `${channels.length > 1 ? 'каналы' : 'канал'} ${channels.map((c) => `<a href="${esc(c.url)}">${esc(c.title)}</a>`).join(', ')}` })));
+  fit(g, prizes, limit, (d, shown) => t('announce', { ...base(g, tz), описание: esc(d), призы: prizeList(prizes, shown, false),
+    канал: `${channels.length > 1 ? 'каналы' : 'канал'} ${channels.map((c) => `<a href="${esc(c.url)}">${esc(c.title)}</a>`).join(', ')}` }));
 
 export const replacementText = (g: Giveaway, w: any, contact: string | null) =>
   t('replacement', { название: esc(g.title), победитель: winnerTag(w), приз: esc(w.prize), мошенники: scam(contact) });
@@ -76,11 +69,11 @@ const winnerLine = (w: any) => `${w.place}. ${esc(displayName({ ...w, id: w.user
 
 export const subscribeText = (g: Giveaway, channels: Channel[], tz: string, retry = false) => retry
   ? t('subscribe_retry', { название: esc(g.title), канал: channelNames(channels) })
-  : withOrganizer(g, t('subscribe', { ...base(g, tz), канал: channelNames(channels) }));
+  : t('subscribe', { ...base(g, tz), канал: channelNames(channels) });
 export const barredText = (g: Giveaway, channels: Channel[]) => t('barred', { название: esc(g.title), канал: channelNames(channels) });
 
-export const menuText = (g: Giveaway, p: Participant, tz: string, welcome = false) => withOrganizer(g, t(statusNote(g) ? 'menu_closed' : welcome ? 'welcome' : 'menu', {
-  ...base(g, tz), билеты: tickets(p.tickets), число: String(p.tickets), до_бонуса: hasBonus(g) ? String(g.bonus_every - p.confirmed_referrals % g.bonus_every) : '' }));
+export const menuText = (g: Giveaway, p: Participant, tz: string, welcome = false) => t(statusNote(g) ? 'menu_closed' : welcome ? 'welcome' : 'menu', {
+  ...base(g, tz), билеты: tickets(p.tickets), число: String(p.tickets), до_бонуса: hasBonus(g) ? String(g.bonus_every - p.confirmed_referrals % g.bonus_every) : '' });
 
 export const linkText = (g: Giveaway, link: string) =>
   t('link', { название: esc(g.title), ссылка: esc(link), награда: rewards(g), предупреждение: g.referral_new_subs_only ? t('link_warning') : '' });
@@ -91,8 +84,8 @@ export const invitesText = (s: { total: number; confirmed: number; pending: numb
   всего: String(s.total), подтверждены: String(s.confirmed), ждут: String(s.pending), снято: s.revoked ? String(s.revoked) : '', не_засчитаны: s.rejected ? String(s.rejected) : '',
   последние: last.map((r) => `${INVITE_STATUS[r.status]} ${esc(displayName(r))}`).join('\n') || t('no_friends') });
 
-export const ticketsText = (g: Giveaway, p: Participant, own: number, ref: number, extra: number) => withOrganizer(g, t('tickets', {
-  число: String(p.tickets), билеты: tickets(p.tickets), организатор: organizerNote(g), участие: String(own), приглашения: String(ref), бонусные: hasBonus(g) || extra ? String(extra) : '' }));
+export const ticketsText = (g: Giveaway, p: Participant, own: number, ref: number, extra: number) => t('tickets', {
+  число: String(p.tickets), билеты: tickets(p.tickets), организатор: '', участие: String(own), приглашения: String(ref), бонусные: hasBonus(g) || extra ? String(extra) : '' });
 
 export const statsText = (p: Participant, s: { total: number; confirmed: number }, link: string, tz: string) => t('stats', {
   всего: String(s.total), подтверждены: String(s.confirmed), не_подтверждены: String(s.total - s.confirmed), число: String(p.tickets), билеты: tickets(p.tickets),
@@ -102,8 +95,8 @@ export function rulesText(g: Giveaway) {
   const friends = !paid(g) ? '' : t('rules_friends', {
     уже_подписан: g.block_subscribed ? t('rule_barred') : g.referral_new_subs_only ? t('rule_subscribed') : '',
     уже_участвовал: t(g.referral_new_users_only ? 'rule_old_no' : 'rule_old_yes') });
-  const build = (own: string) => withOrganizer(g, t('rules', { ...base(g, 'UTC'), свои_правила: esc(own), про_друзей: friends,
-    про_призы: t(g.one_prize_per_user ? 'rule_one_prize' : 'rule_many_prizes'), часы: g.claim_hours ? String(g.claim_hours) : '' }));
+  const build = (own: string) => t('rules', { ...base(g, 'UTC'), свои_правила: esc(own), про_друзей: friends,
+    про_призы: t(g.one_prize_per_user ? 'rule_one_prize' : 'rule_many_prizes'), часы: g.claim_hours ? String(g.claim_hours) : '' });
   // сообщение Telegram не длиннее 4096 символов
   const room = 4000 - build('').length;
   return build(g.rules.length > room ? g.rules.slice(0, room - 1) + '…' : g.rules);
@@ -112,8 +105,7 @@ export function rulesText(g: Giveaway) {
 const winnerTag = (w: any) => w.username ? '@' + esc(w.username) : `<a href="tg://user?id=${w.user_id}">${esc(displayName({ ...w, id: w.user_id }))}</a>`;
 export const resultsText = (g: Giveaway, winners: any[], contact: string | null) => t('results', {
   название: esc(g.title), мошенники: scam(contact), участников: String(winners[0].entries_count), всего_билетов: String(winners[0].total_tickets),
-  победители: winners.map((w) => t('line_winner', { медаль: medal(w.place), победитель: winnerTag(w), приз: esc(w.prize) })
-    + (g.assignment?.place === w.place && g.assignment?.user_id === w.user_id ? ' (выбор организатора)' : '')).join('\n') });
+  победители: winners.map((w) => t('line_winner', { медаль: medal(w.place), победитель: winnerTag(w), приз: esc(w.prize) })).join('\n') });
 
 const wonList = (prizes: { place: number; title: string }[]) => prizes.map((p) => t('line_place', { место: String(p.place), приз: esc(p.title) })).join('\n');
 export const respondedText = (g: Giveaway, prizes: { place: number; title: string }[], contact: string | null) =>

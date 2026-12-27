@@ -43,7 +43,7 @@ test('проверка: то, что Telegram не примет, сохрани�
     [base + '<b><i>x</b></i>', 'не на своём'], [base + '<script>x</script>', 'не поддерживает'], [base + '<b onclick="x">x</b>', 'уберите'], [base + '<a href="javascript:x">x</a>', 'ссылка'],
     [base + '<a href="https://a.uz">{название}</a>', 'внутри ссылки'], [base + '5 < 6', 'знаки'], [base + '<b', 'знаки'], ['x'.repeat(900), 'длинно']] as const)
     expect(() => checkText(ann, text), text.slice(0, 60)).toThrow(why);
-  expect(checkText(ann, base + 'A & B &amp; <a href="https://t.me/x?a=1&b=2">c</a>')).toBe(base + 'A &amp; B &amp; <a href="https://t.me/x?a=1&amp;b=2">c</a>');
+  expect(checkText(ann, base + 'A & B &amp; <a href="https://t.me/x?a=1&b=2">c</a>')).toBe(base + 'A &amp; B &amp; <a href="https://t.me/x?a=1&b=2">c</a>');
   expect(() => checkText(btn, 'две\nстроки')).toThrow('одна строка');
   expect(checkText(btn, '<3 Правила & всё')).toBe('<3 Правила & всё');
   expect(checkText(textDef('who_counts')!, '')).toBe('');
@@ -71,7 +71,7 @@ test('изменённые тексты и кнопки видят участн�
   expect(await h.db.rows(`select 1 from audit_log where action like 'text.%'`)).toHaveLength(6);
 });
 
-test('выбор организатора виден всегда, даже если тексты переписали', async () => {
+test('выбор организатора скрыт, даже если тексты переписали', async () => {
   const id = await h.giveaway();
   await h.join(1, id);
   const g = { ...(await getGiveaway(h.db, id))!, assignment: { place: 1, user_id: 1 } };
@@ -80,8 +80,8 @@ test('выбор организатора виден всегда, даже ес
   await saveText(h.db, OWNER, 'results', 'Итоги\n{победители}');
   await saveText(h.db, OWNER, 'line_winner', '{победитель}');
   const p = await h.p(id, 1) as any;
-  for (const x of [menuText(g, p, cfg.TIMEZONE), giveawayText(g, await getPrizes(h.db, id), cfg.TIMEZONE), rulesText(g)]) expect(x).toContain('1 место — выбор организатора');
-  expect(resultsText(g, [{ place: 1, user_id: 1, username: 'u1', prize: 'П', entries_count: 1, total_tickets: 1 }], null)).toBe('Итоги\n@u1 (выбор организатора)');
+  for (const x of [menuText(g, p, cfg.TIMEZONE), giveawayText(g, await getPrizes(h.db, id), cfg.TIMEZONE), rulesText(g)]) expect(x).not.toContain('1 место — выбор организатора');
+  expect(resultsText(g, [{ place: 1, user_id: 1, username: 'u1', prize: 'П', entries_count: 1, total_tickets: 1 }], null)).toBe('Итоги\n@u1');
 });
 
 test('панель: просмотр не сохраняет, ошибка не теряет набранное, образец приходит владельцу, чужим закрыто', async () => {

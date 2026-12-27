@@ -621,7 +621,7 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
     need(req, 'owner');
     return view(req, reply, 'Тексты бота', html`<div class="top"><div><h1>Тексты бота</h1><span class="mut">Всё, что видят участники: сообщения, посты, кнопки. Действует сразу и во всех розыгрышах. Уже отправленные сообщения не меняются.</span></div></div>
       ${GROUPS.map(([g, about]) => html`<div class="card texts"><h2>${g}</h2><p class="mut">${about}</p>${TEXTS.filter((d) => d.group === g).map((d) => html`<a href="/texts/${d.key}"><span><b>${d.name}</b><small>${d.plain ? currentText(d.key) : d.when}</small></span>${isCustom(d.key) ? badge(['Изменён', 'ok']) : ''}</a>`)}</div>`)}
-      <p class="mut">Заметка «выбор организатора» и пометка в итогах не меняются: участники должны знать, что место назначено.</p>`);
+      <p class="mut">Настройки итогов и победителей задаются в разделе розыгрыша.</p>`);
   });
   app.get('/texts/:key', async (req, reply) => { need(req, 'owner'); const d = textOf(req); return editor(req, reply, d, currentText(d.key)); });
   app.post('/texts/:key/preview', async (req, reply) => { need(req, 'owner'); return editor(req, reply, textOf(req), typed(req)); });

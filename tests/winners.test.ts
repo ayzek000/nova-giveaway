@@ -212,7 +212,7 @@ test('ночная копия ставится один раз в день, о �
   expect(h.tg.last(OWNER).text).toContain('копия не отправлена');
 });
 
-test('назначение привязано к ID, сохраняется при повторном выборе и видно в посте', async () => {
+test('назначение привязано к ID, сохраняется при повторном выборе и не видно в посте', async () => {
   const gid = await h.giveaway();
   await h.join(1, gid);
   await h.join(2, gid);
@@ -233,7 +233,7 @@ test('назначение привязано к ID, сохраняется пр
     expect((await currentWinners(h.db, gid)).map(w => w.user_id)).toEqual([1, 2]);
   }
   await publishResults(h.db, h.bot.api, OWNER, gid);
-  expect(h.tg.last(CHANNEL).text).toContain('выбор организатора');
+  expect(h.tg.last(CHANNEL).text).not.toContain('выбор организатора');
 });
 
 test('если назначенный участник отписался, место разыгрывается по действующим билетам', async () => {
