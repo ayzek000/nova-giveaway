@@ -153,7 +153,19 @@ const announceable = async (db: Db, id: number) => {
   if (!isAccepting(g)) throw new UserError('Анонс можно опубликовать, пока розыгрыш идёт и не приостановлен');
   return g;
 };
-export const sampleAnnounce = async (db: Db, api: Api, bot: string, tz: string, id: number, to: number) => sendAnnounce(db, api, bot, tz, await announceable(db, id), to);
+/** Образец доступен и до запуска: проверить пост лучше заранее. */
+export async function sampleAnnounce(db: Db, api: Api, bot: string, tz: string, id: number, to: number) {
+  const g = await getGiveaway(db, id);
+  if (!g || !['draft', 'scheduled', 'active'].includes(g.status)) throw new UserError('Образец доступен до окончания розыгрыша');
+  await sendAnnounce(db, api, bot, tz, g, to);
+}
+
+/** Пост с итогами только администратору. Участники ничего не получают. */
+export async function sampleResults(db: Db, api: Api, id: number, to: number) {
+  const g = await getGiveaway(db, id), winners = await currentWinners(db, id);
+  if (!g || !winners.length) throw new UserError('Победители ещё не выбраны');
+  for (const p of splitHtml(resultsText(g, winners))) await api.sendMessage(to, p, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
+}
 
 /** seen: сколько анонсов уже было на экране администратора. Двойное нажатие не создаст два поста. */
 export async function publishAnnounce(db: Db, api: Api, bot: string, tz: string, actor: number, id: number, seen: number) {

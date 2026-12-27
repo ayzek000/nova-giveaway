@@ -59,6 +59,9 @@ test('полный цикл розыгрыша через панель', async (
   expect((await h.db.one(`select starts_at from giveaways where id=$1`, [id]))!.starts_at.toISOString()).toBe('2020-01-01T05:00:00.000Z'); // Ташкент, UTC+5
   const page = () => app.inject({ url, cookies: s.cookies }).then((r) => r.body);
   expect(await page()).toContain('Новый &lt;b&gt;год&lt;/b&gt;');
+  expect(await page()).toContain('Так будет выглядеть пост');
+  await s.post(url + '/announce', { seen: '0' }); // черновик в канал не публикуется
+  expect(h.tg.to(-1001234567890)).toHaveLength(0);
   await s.post(url + '/action', { action: 'launch' });
   await s.post(url + '/announce', { sample: '1' });
   expect(h.tg.last(OWNER).text).toContain('Как участвовать');
@@ -72,7 +75,12 @@ test('полный цикл розыгрыша через панель', async (
   await s.post(url + '/action', { action: 'finish', confirm: 'yes' });
   await s.post(url + '/draw', { confirm: 'yes' });
   await h.worker.drain();
-  expect(await page()).toContain('Опубликовать итоги');
+  const n = h.tg.to(-1001234567890).length, users = h.tg.to(1).length + h.tg.to(2).length;
+  expect(await page()).toMatch(/Предпросмотр итогов[\s\S]*Поздравляем победителей[\s\S]*Отправить участникам/);
+  await s.post(url + '/publish', { sample: '1' });
+  await h.worker.drain();
+  expect(h.tg.last(OWNER).text).toContain('Итоги розыгрыша');
+  expect([h.tg.to(-1001234567890).length, h.tg.to(1).length + h.tg.to(2).length]).toEqual([n, users]); // участники ничего не узнали
   await s.post(url + '/publish');
   expect(await page()).toContain('Итоги опубликованы');
   const w1 = (await h.db.one('select user_id from current_winners where place = 1'))!.user_id;

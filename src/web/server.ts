@@ -42,7 +42,7 @@ export async function createServer(cfg: Config, db: Db, bot: Bot, log: Logger) {
 
   app.addHook('onSend', async (_req, reply) => {
     reply.headers({
-      'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+      'content-security-policy': "default-src 'none'; script-src 'self'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
       'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'cache-control': 'no-store',
       ...(secure ? { 'strict-transport-security': 'max-age=31536000' } : {}),
     });
