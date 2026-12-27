@@ -25,3 +25,8 @@ export const retryJob = (q: Q, id: number, delaySec: number, error: string, coun
 /** Задачи, зависшие из-за падения процесса, возвращаются в очередь. */
 export const requeueStuck = (q: Q) =>
   q.query(`update jobs set status = 'queued', locked_at = null where status = 'running' and locked_at < now() - interval '5 minutes'`);
+
+/** Копия каждому владельцу. Ключ не даёт сделать вторую за тот же период. */
+export const enqueueBackup = (q: Q, period: string) =>
+  q.query(`insert into jobs (kind, payload, priority, dedupe_key) select 'backup', jsonb_build_object('user_id', user_id), 40, 'backup:' || $1::text || ':' || user_id
+    from admins where active and role = 'owner' on conflict (dedupe_key) do nothing`, [period]);

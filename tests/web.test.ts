@@ -40,6 +40,7 @@ test('CSRF и права администратора', async () => {
   expect((await m.post(`/giveaways/${g}/action`, { action: 'pause' })).statusCode).toBe(403);
   for (const u of ['/admins', '/audit', '/settings', '/broadcasts', '/giveaways/new']) expect((await app.inject({ url: u, cookies: m.cookies })).statusCode, u).toBe(403);
   expect((await m.post('/admins', { user_id: '901', name: 'x', role: 'owner', active: 'on' })).statusCode).toBe(403);
+  for (const u of [`/giveaways/${g}/announce`, `/giveaways/${g}/winner/replace`, `/giveaways/${g}/winner/delivered`, '/settings/backup']) expect((await m.post(u, { seen: '0' })).statusCode, u).toBe(403);
   await m.post('/users/1/moderate', { giveaway_id: String(g), moderation: 'disqualified', reason: 'накрутка' });
   expect((await h.p(g, 1)).status).toBe('disqualified');
   await saveAdmin(h.db, OWNER, [OWNER], { user_id: 901, name: 'Мод', role: 'admin', permissions: [], active: false });
@@ -59,6 +60,10 @@ test('полный цикл розыгрыша через панель', async (
   const page = () => app.inject({ url, cookies: s.cookies }).then((r) => r.body);
   expect(await page()).toContain('Новый &lt;b&gt;год&lt;/b&gt;');
   await s.post(url + '/action', { action: 'launch' });
+  await s.post(url + '/announce', { sample: '1' });
+  expect(h.tg.last(OWNER).text).toContain('Как участвовать');
+  await s.post(url + '/announce', { seen: '0' }); await s.post(url + '/announce', { seen: '0' });
+  expect(h.tg.to(-1001234567890)).toHaveLength(1);
   await h.join(1, id); await h.join(2, id);
   await s.post(url, { ...f, title: 'Другое', prize_title: 'Подмена', channel: '' }); // призы идущего розыгрыша не меняются
   expect((await h.db.rows('select title from prizes order by place')).map((p) => p.title)).toEqual(['Premium', 'Звёзды']);
@@ -70,6 +75,12 @@ test('полный цикл розыгрыша через панель', async (
   expect(await page()).toContain('Опубликовать итоги');
   await s.post(url + '/publish');
   expect(await page()).toContain('Итоги опубликованы');
+  const w1 = (await h.db.one('select user_id from current_winners where place = 1'))!.user_id;
+  await s.post(url + '/winner/delivered', { place: '1', user_id: String(w1), value: '1' });
+  expect(await page()).toContain('Выдано 1 из 2');
+  await s.post(url + '/winner/replace', { place: '1', user_id: String(w1), reason: 'не ответил' });
+  expect(await h.db.rows('select 1 from winner_replacements')).toHaveLength(0); // приз выдан
+  await s.post(url + '/winner/delivered', { place: '1', user_id: String(w1), value: '0' });
   await s.post(url + '/draw', { confirm: 'yes', reason: 'причина' }); // без слова ПОВТОРИТЬ
   expect(await h.db.rows('select 1 from draws')).toHaveLength(1);
   await s.post(url + '/draw', { word: 'повторить', reason: 'причина' });

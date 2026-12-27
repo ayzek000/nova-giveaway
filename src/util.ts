@@ -56,3 +56,6 @@ export function plural(n: number, one: string, few: string, many: string) {
 export const fmtDate = (d: Date | string, tz: string) =>
   new Intl.DateTimeFormat('ru-RU', { timeZone: tz, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
     .format(new Date(d));
+
+/** Текущее время в часовом поясе: YYYY-MM-DD HH:MM */
+export const localTime = (tz: string, d = new Date()) => new Intl.DateTimeFormat('sv-SE', { timeZone: tz, dateStyle: 'short', timeStyle: 'short' }).format(d);

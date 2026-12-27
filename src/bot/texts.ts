@@ -2,6 +2,7 @@ import { displayName, esc, fmtDate, plural } from '../util.js';
 import type { Channel, Giveaway, Participant, Prize } from '../domain/types.js';
 
 export const refLink = (bot: string, code: string) => `https://t.me/${bot}?start=${code}`;
+export const participateUrl = (bot: string, id: number) => `https://t.me/${bot}?start=g_${id}`;
 const tickets = (n: number) => `${n} ${plural(n, 'билет', 'билета', 'билетов')}`;
 
 /** Делит длинный текст по строкам под лимит Telegram. Теги у нас не пересекают границы строк. */
@@ -33,6 +34,26 @@ export function giveawayText(g: Giveaway, prizes: Prize[], tz: string, winners: 
   if (g.results_published_at && winners.length) lines.push('', '🏆 <b>Победители</b>', ...winners.slice(0, 20).map(winnerLine));
   return lines.join('\n');
 }
+
+/** Пост в канал. Если текст длиннее лимита, сначала сокращается описание, затем список призов. */
+export function announceText(g: Giveaway, prizes: Prize[], channels: Channel[], tz: string, limit: number): string {
+  const build = (description: string, shown: number) => [
+    `🎁 <b>${esc(g.title)}</b>`, ...(description ? ['', esc(description)] : []),
+    '', '<b>Призы</b>', ...prizes.slice(0, shown).map((p) => `${medal(p.place)} ${esc(p.title.slice(0, 100))}`), ...(prizes.length > shown ? [`…и ещё ${prizes.length - shown}`] : []),
+    '', '<b>Как участвовать</b>',
+    `1. Подпишитесь на ${channels.length > 1 ? 'каналы' : 'канал'} ${channels.map((c) => `<a href="${esc(c.url)}">${esc(c.title)}</a>`).join(', ')}`,
+    '2. Нажмите «Участвовать» и подтвердите подписку в боте',
+    ...(!g.tickets_per_referral ? [] : [g.base_tickets ? `3. Приглашайте друзей: +${tickets(g.tickets_per_referral)} за каждого` : `3. Пригласите друзей: ${tickets(g.tickets_per_referral)} за каждого. Без приглашений билетов нет`]),
+    '', `📅 До ${fmtDate(g.ends_at, tz)}`,
+  ].join('\n');
+  let shown = Math.min(20, prizes.length);
+  while (shown > 1 && build('', shown).length > limit) shown--;
+  let d = g.description.trim();
+  while (d && build(d, shown).length > limit) d = d.length < 20 ? '' : d.slice(0, Math.floor(d.length * 0.9)).replace(/\s+\S*$/, '').replace(/…?$/, '…');
+  return build(d, shown);
+}
+
+export const replacementText = (g: Giveaway, w: any) => `🔄 <b>Розыгрыш «${esc(g.title)}»: новый победитель</b>\n\n${winnerTag(w)} — ${esc(w.prize)}\n\nВыбран случайно среди билетов этого розыгрыша. Поздравляем!`;
 
 const winnerLine = (w: any) => `${w.place}. ${esc(displayName({ ...w, id: w.user_id }))} — ${esc(w.prize)}`;
 
@@ -89,15 +110,22 @@ export const rulesText = (g: Giveaway) => [
   '• Подписка на канал нужна до подведения итогов. Без неё билеты не действуют.',
   '• Победителей выбирают случайно, каждый билет имеет равный шанс.',
   g.one_prize_per_user ? '• Один участник получает не больше одного приза.' : '• Один участник может получить несколько призов.',
+  ...(g.claim_hours ? [`• Победитель должен ответить боту в течение ${g.claim_hours} ч после сообщения о выигрыше, иначе приз может перейти другому участнику.`] : []),
 ].join('\n');
 
+const winnerTag = (w: any) => w.username ? '@' + esc(w.username) : `<a href="tg://user?id=${w.user_id}">${esc(displayName({ ...w, id: w.user_id }))}</a>`;
 export function resultsText(g: Giveaway, winners: any[]) {
   const d = winners[0];
   return [`🏆 <b>Итоги розыгрыша «${esc(g.title)}»</b>`, '', ...winners.map((w) =>
-    `${medal(w.place)} ${w.username ? '@' + esc(w.username) : `<a href="tg://user?id=${w.user_id}">${esc(displayName({ ...w, id: w.user_id }))}</a>`} — ${esc(w.prize)}`),
+    `${medal(w.place)} ${winnerTag(w)} — ${esc(w.prize)}`),
     '', 'Поздравляем победителей!', '', `Участников: ${d.entries_count}, билетов: ${d.total_tickets}`,
     `Контрольная сумма списка билетов: <code>${d.entries_hash}</code>`].join('\n');
 }
+
+export const respondedText = (g: Giveaway, prizes: { place: number; title: string }[]) => [
+  '✅ <b>Спасибо, ответ получен!</b>', '', `Розыгрыш «${esc(g.title)}»`, ...prizes.map((p) => `${p.place} место: ${esc(p.title)}`), '',
+  'Организатор знает, что вы на связи, и напишет вам, чтобы передать приз.',
+].join('\n');
 
 export function notification(type: string, g: Giveaway, d: any, tz: string): string {
   const t = `«${esc(g.title)}»`;
@@ -108,7 +136,8 @@ export function notification(type: string, g: Giveaway, d: any, tz: string): str
     case 'referral_revoked': return (d.count > 1 ? `➖ Больше не действует приглашений: ${d.count}. Участники отписались от канала или исключены.` : `➖ Приглашение ${esc(d.invitee)} больше не действует: участник отписался от канала или исключён.`) + `\nВаших билетов: ${d.tickets}`;
     case 'unsubscribed': return `⚠️ Вы отписались от канала, поэтому участие в розыгрыше ${t} приостановлено.\n\nПодпишитесь снова до ${fmtDate(g.ends_at, tz)}, и билеты вернутся.`;
     case 'reminder': return `⏰ Розыгрыш ${t} заканчивается ${fmtDate(g.ends_at, tz)}.\n\nУ вас ${tickets(d.tickets)}. Ещё можно пригласить друзей. Не отписывайтесь от канала до подведения итогов.`;
-    case 'winner': return `🏆 <b>Поздравляем, вы выиграли!</b>\n\nРозыгрыш ${t}\n${d.prizes.map((p: any) => `${p.place} место: ${esc(p.title)}`).join('\n')}\n\nОрганизатор свяжется с вами, чтобы передать приз.`;
+    case 'winner': return `🏆 <b>Поздравляем, вы выиграли!</b>\n\nРозыгрыш ${t}\n${d.prizes.map((p: any) => `${p.place} место: ${esc(p.title)}`).join('\n')}\n\n${d.deadline ? `Нажмите кнопку ниже до ${fmtDate(d.deadline, tz)}. Если не ответить, приз может перейти другому участнику. Организатор свяжется с вами и передаст приз.` : 'Нажмите кнопку ниже, чтобы организатор знал, что вы на связи. Он свяжется с вами и передаст приз.'}`;
+    case 'prize_reassigned': return `Приз «${esc(d.prize)}» в розыгрыше ${t} передан другому участнику.\n\nЕсли это ошибка, напишите организатору.`;
     case 'results': return `🏁 Подведены итоги розыгрыша ${t}. Победители объявлены в канале. Спасибо за участие!`;
     case 'disqualified': return `🚫 Вы исключены из розыгрыша ${t}.\nПричина: ${esc(d.reason || 'нарушение правил')}`;
     case 'restricted': return `⏸ Ваше участие в розыгрыше ${t} временно ограничено.\nПричина: ${esc(d.reason || 'проверка')}`;

@@ -8,6 +8,7 @@ import { createLoginToken, getAdmin } from '../domain/admins.js';
 import { currentWinners } from '../domain/draw.js';
 import { activeGiveaways, getGiveaway, getPrizes, isAccepting } from '../domain/giveaways.js';
 import { enqueue } from '../domain/jobs.js';
+import { respond } from '../domain/prizes.js';
 import { getParticipant, referralStats, register } from '../domain/participants.js';
 import { alertChannelProblem, applySubscription, ChannelConfigError, getChannels, isMember, refreshSubscription, saveSubscription } from '../domain/subscriptions.js';
 import type { Giveaway } from '../domain/types.js';
@@ -98,15 +99,19 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
 
   async function start(ctx: Context, payload: string) {
     const u = ctx.from!;
-    const source = payload.startsWith('src_') ? 'src:' + payload.slice(4, 44) : null;
+    // кнопка «Участвовать» из анонса ведёт в конкретный розыгрыш; черновики по номеру не раскрываем
+    const asked = payload.match(/^g_(\d{1,15})$/)?.[1];
+    const target = asked ? await getGiveaway(db, Number(asked)) : undefined;
+    const aimed = target && !['draft', 'scheduled'].includes(target.status) ? target.id : null;
+    const source = aimed ? 'src:announce' : payload.startsWith('src_') ? 'src:' + payload.slice(4, 44) : null;
     const code = !source && /^[A-Za-z0-9]{10}$/.test(payload) ? payload : null;
     const active = await activeGiveaways(db);
     const only = active.length === 1 ? active[0]!.id : null;
-    const r = await register(db, u, { code, source, giveawayId: only });
+    const r = await register(db, u, { code, source, giveawayId: aimed ?? only });
     if (r.result === 'no_giveaway') return showList(ctx);
     const g = (await getGiveaway(db, r.giveaway_id!))!;
     if (r.result === 'closed') return render(ctx, `${T.statusNote(g) || 'Приём участников закрыт'}: «${esc(g.title)}»`, noticeKb());
-    if (!code && r.result === 'exists' && active.length > 1) return showList(ctx);
+    if (!code && !aimed && r.result === 'exists' && active.length > 1) return showList(ctx);
     return checkAndShow(ctx, g, false);
   }
 
@@ -154,7 +159,7 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
   priv.on('message', (ctx) => ctx.reply('Откройте меню командой /menu'));
 
   priv.callbackQuery('p', async (ctx) => { await showList(ctx); await ctx.answerCallbackQuery(); });
-  priv.callbackQuery(/^([mglitrsucj]):(\d{1,15})(?::(\d{1,6}))?$/, async (ctx) => {
+  priv.callbackQuery(/^([mglitrsucjw]):(\d{1,15})(?::(\d{1,6}))?$/, async (ctx) => {
     const kind = ctx.match[1]!, gid = Number(ctx.match[2]), uid = ctx.from.id;
     if (kind === 'c' && !checks.allow(uid)) return void await ctx.answerCallbackQuery({ text: 'Подождите несколько секунд и попробуйте снова.' });
     // сразу убираем «часики»; если запрос устарел, это не мешает показать экран
@@ -162,6 +167,10 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
     const g = await getGiveaway(db, gid);
     if (!g || g.status === 'draft' || g.status === 'scheduled') return showList(ctx);
 
+    if (kind === 'w') {
+      const prizes = await respond(db, gid, uid);
+      return render(ctx, prizes ? T.respondedText(g, prizes) : 'Этот приз уже не закреплён за вами. Если это ошибка, напишите организатору.', noticeKb());
+    }
     if (kind === 'u') return render(ctx, T.rulesText(g), backKb(gid));
     let p = await getParticipant(db, gid, uid);
     if (kind === 'g') {

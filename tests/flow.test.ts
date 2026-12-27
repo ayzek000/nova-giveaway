@@ -262,7 +262,7 @@ test('расписание: автозапуск, напоминание оди�
   await h.db.query(`update giveaways set ends_at = now() - interval '1 second'`);
   await h.worker.schedule(); await h.worker.drain();
   expect((await h.db.one('select status from giveaways'))!.status).toBe('finished');
-  expect(h.tg.last(OWNER).text).toContain('завершён');
+  expect(h.tg.to(OWNER).some((m) => m.text.includes('завершён'))).toBe(true); // следом может прийти ночная копия
 });
 
 test('очередь: 429 ждёт и не тратит попытку, 403 помечает заблокировавшего', async () => {

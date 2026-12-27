@@ -2,11 +2,13 @@ import { readFileSync } from 'node:fs';
 import pg from 'pg';
 
 // bigint -> number: Telegram ID гарантированно меньше 2^52
-pg.types.setTypeParser(20, (v) => {
+const int8 = (v: string) => {
   const n = Number(v);
   if (!Number.isSafeInteger(n)) throw new Error('bigint вне безопасного диапазона: ' + v);
   return n;
-});
+};
+pg.types.setTypeParser(20, int8);
+pg.types.setTypeParser(1016 as any, (v) => (v === '{}' ? [] : v.slice(1, -1).split(',').map(int8))); // bigint[]
 
 export interface Q {
   query<R extends pg.QueryResultRow = any>(text: string, values?: unknown[]): Promise<pg.QueryResult<R>>;

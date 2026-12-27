@@ -17,6 +17,8 @@ export async function startDraw(db: Db, giveawayId: number, actor: number, reaso
     const prev = (await q.query('select status, draw_no from draws where giveaway_id = $1 order by draw_no', [giveawayId])).rows;
     if (prev.some((d) => d.status === 'verifying')) throw new UserError('Выбор победителей уже идёт');
     const isRepeat = prev.some((d) => d.status === 'completed');
+    if (isRepeat && (await q.query('select 1 from current_winners join prize_claims using (draw_id, place, user_id) where giveaway_id = $1 and delivered_at is not null limit 1', [giveawayId])).rowCount)
+      throw new UserError('Часть призов уже выдана. Замените только нужных победителей или снимите отметки о выдаче');
     if (isRepeat && reason.trim().length < 5) throw new UserError('Для повторного выбора укажите причину');
     const id = (await q.query(`insert into draws (giveaway_id, draw_no, algorithm_version, reason, started_by)
       values ($1,$2,$3,$4,$5) returning id`,
@@ -101,12 +103,15 @@ export async function finalizeDraw(db: Db, drawId: number, seed = randomBytes(32
   });
 }
 
+/** Кому принадлежат призы сейчас, с учётом замен, и что с выдачей. */
 export const currentWinners = (db: Db, giveawayId: number) => db.rows(`
-  select w.place, w.user_id, w.tickets, p.title prize, p.description prize_description, u.username, u.first_name, u.last_name, u.bot_blocked,
-         d.id draw_id, d.draw_no, d.entries_hash, d.entries_count, d.total_tickets, d.seed, pt.status participant_status
-    from winners w join draws d on d.id = w.draw_id and d.status = 'completed'
+  select w.place, w.user_id, w.tickets, w.replaced, p.title prize, p.description prize_description, u.username, u.first_name, u.last_name, u.bot_blocked,
+         d.id draw_id, d.draw_no, d.entries_hash, d.entries_count, d.total_tickets, d.seed, pt.status participant_status,
+         c.user_id is not null claim, c.deadline_at, c.responded_at, c.delivered_at
+    from current_winners w join draws d on d.id = w.draw_id
     join prizes p on p.id = w.prize_id join users u on u.id = w.user_id
     left join participants pt on pt.giveaway_id = w.giveaway_id and pt.user_id = w.user_id
+    left join prize_claims c on c.draw_id = w.draw_id and c.place = w.place and c.user_id = w.user_id
    where w.giveaway_id = $1 order by w.place`, [giveawayId]);
 
 /** Полный протокол для независимой проверки (scripts/verify-draw.ts). */
@@ -119,6 +124,7 @@ export async function drawProtocol(db: Db, drawId: number) {
     one_prize_per_user: d.one_prize_per_user, total_tickets: d.total_tickets,
     places: (await db.one('select count(*) n from prizes where giveaway_id = $1', [d.giveaway_id]))!.n,
     winners: await db.rows('select place, user_id, tickets from winners where draw_id = $1 order by place', [drawId]),
+    replacements: await db.rows('select place, old_user_id, new_user_id, tickets, seed, excluded, entries_hash, reason, created_at from winner_replacements where draw_id = $1 order by id', [drawId]),
     entries: await db.rows('select user_id, tickets from draw_entries where draw_id = $1 order by user_id', [drawId]),
   };
 }

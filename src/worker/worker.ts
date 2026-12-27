@@ -1,19 +1,25 @@
-import { GrammyError, type Api } from 'grammy';
+import { GrammyError, InputFile, type Api } from 'grammy';
 import type { Logger } from 'pino';
 import type { Config } from '../config.js';
 import type { Db } from '../db.js';
 import { notification } from '../bot/texts.js';
+import { createBackup } from '../domain/backup.js';
 import { drawStep, failDraw } from '../domain/draw.js';
 import { giveawayAction, getGiveaway } from '../domain/giveaways.js';
-import { claimJobs, enqueue, finishJob, requeueStuck, retryJob, type Job } from '../domain/jobs.js';
+import { claimJobs, enqueue, enqueueBackup, finishJob, requeueStuck, retryJob, type Job } from '../domain/jobs.js';
 import { getParticipant } from '../domain/participants.js';
+import { expireClaims } from '../domain/prizes.js';
 import { alertChannelProblem, ChannelConfigError, getChannels, refreshSubscription } from '../domain/subscriptions.js';
 import { getSettings } from '../domain/settings.js';
 import { scanFraud } from '../domain/antifraud.js';
 import type { Channel } from '../domain/types.js';
-import { displayName, esc, mapLimit, Pacer, sleep } from '../util.js';
+import { displayName, esc, localTime, mapLimit, Pacer, sleep } from '../util.js';
 
 const MAX_ATTEMPTS = 6;
+/** Копия делается раз в сутки после этого часа по местному времени. */
+const BACKUP_HOUR = 4;
+/** Лимит Telegram на файл от бота 50 МБ. */
+const MAX_FILE = 49 * 1024 * 1024;
 /** Уведомления о приглашениях приходят пачками; в один чат Telegram пускает ~1 сообщение в секунду. */
 const MERGED = new Set(['referral_confirmed', 'referral_revoked']);
 const MERGE_GAP_MS = 3000;
@@ -88,6 +94,7 @@ export class Worker {
         await finishJob(this.db, job.id, 'failed', msg);
         this.log.error({ job: job.id, kind: job.kind, err: msg }, 'задача не выполнена');
         if (job.kind === 'draw_step') await failDraw(this.db, job.payload.draw_id, 'Telegram долго не отвечал: ' + msg);
+        if (job.kind === 'backup') await enqueue(this.db, 'admin_alert', { type: 'backup_failed', message: msg }, { priority: 1 });
       } else await retryJob(this.db, job.id, Math.min(300, 2 ** job.attempts * 2), msg);
     }
   }
@@ -107,6 +114,7 @@ export class Worker {
         if (!(await drawStep(this.db, this.api, this.checks, d.draw_id))) await enqueue(this.db, 'draw_step', d, { priority: 5 });
         return;
       case 'admin_alert': return this.alert(job.id, d);
+      case 'backup': return this.backup(d.user_id);
       case 'send': return this.send(d.user_id, d.html);
       case 'broadcast': {
         const b = await this.db.one('select text, status from broadcasts where id = $1', [job.broadcast_id]);
@@ -125,13 +133,29 @@ export class Worker {
           data.count = 1 + same.length;
           data.amount = same.reduce((n, r) => n + (r.payload.amount ?? 0), d.amount ?? 0);
         }
-        if (d.type === 'winner') data.prizes = await this.db.rows('select w.place, p.title from winners w join prizes p on p.id = w.prize_id where w.draw_id = $1 and w.user_id = $2 order by w.place', [d.draw_id, d.user_id]);
+        if (d.type === 'winner') {
+          data.prizes = await this.db.rows(`select w.place, p.title, c.deadline_at from current_winners w join prizes p on p.id = w.prize_id
+            left join prize_claims c on c.draw_id = w.draw_id and c.place = w.place and c.user_id = w.user_id where w.draw_id = $1 and w.user_id = $2 order by w.place`, [d.draw_id, d.user_id]);
+          if (!data.prizes.length) return; // приз успели передать другому
+          data.deadline = data.prizes.map((x: any) => x.deadline_at).filter(Boolean).sort((a: Date, b: Date) => +a - +b)[0];
+        }
         if (d.type === 'reminder' && p?.status !== 'active') return;
         return this.send(d.user_id, notification(d.type, g, data, this.cfg.TIMEZONE),
-          d.type === 'unsubscribed' ? { text: 'Проверить подписку', callback_data: 'c:' + g.id } : { text: 'Открыть меню', callback_data: 'm:' + g.id });
+          d.type === 'winner' ? { text: '✅ Я на связи', callback_data: 'w:' + g.id }
+            : d.type === 'unsubscribed' ? { text: 'Проверить подписку', callback_data: 'c:' + g.id } : { text: 'Открыть меню', callback_data: 'm:' + g.id });
       }
       default: throw new Error('неизвестный тип задачи: ' + job.kind);
     }
+  }
+
+  /** Резервная копия уходит владельцу файлом в личный чат. */
+  private async backup(userId: number) {
+    const { file, counts } = await createBackup(this.db);
+    if (file.length > MAX_FILE) throw new Error('копия больше 50 МБ, Telegram её не примет. Делайте копии через scripts/backup.sh');
+    const day = localTime(this.cfg.TIMEZONE).slice(0, 10);
+    await this.messages.wait();
+    await this.api.sendDocument(userId, new InputFile(file, `nova-${day}.jsonl.gz`), { disable_notification: true, parse_mode: 'HTML',
+      caption: `💾 Резервная копия за ${day}\nПользователей: ${counts.users}, розыгрышей: ${counts.giveaways}\n\nВнутри данные участников: никому не пересылайте.` });
   }
 
   /** Раскладывает оповещение по администраторам: каждому своя задача со своими повторами. */
@@ -144,15 +168,26 @@ export class Worker {
       : d.type === 'channel' ? `⚠️ Проблема с каналом: ${esc(d.message)}`
       : d.type === 'finished' ? `🏁 Розыгрыш ${title} завершён, начисления остановлены. Можно выбирать победителей.${link('/giveaways/' + d.giveaway_id)}`
       : d.type === 'draw_done' ? `🏆 Победители розыгрыша ${title} выбраны. Проверьте и опубликуйте итоги.${link('/giveaways/' + d.giveaway_id)}`
+      : d.type === 'draw_reply' ? `✅ Победитель розыгрыша ${title} на связи: ${await this.contact(d.user_id)}. Можно передавать приз.${link('/giveaways/' + d.giveaway_id)}`
+      : d.type === 'draw_expired' ? `⏳ Розыгрыш ${title}: срок ответа вышел, победитель не ответил. Мест: ${d.places.length} (${d.places.slice(0, 20).join(', ')}${d.places.length > 20 ? '…' : ''}). Можно подождать ещё или заменить победителя.${link('/giveaways/' + d.giveaway_id)}`
+      : d.type === 'backup_failed' ? `⚠️ Резервная копия не отправлена: ${esc(d.message)}`
       : `⚠️ Выбор победителей ${title} не выполнен: ${esc(d.message)}`;
-    const need = ['suspicious', 'mass'].includes(d.type) ? 'moderation' : d.type.startsWith('draw') ? 'draw' : 'giveaways';
+    const need = ['suspicious', 'mass'].includes(d.type) ? 'moderation' : d.type.startsWith('draw') ? 'draw' : d.type === 'backup_failed' ? 'owner' : 'giveaways';
     for (const a of await this.db.rows(`select user_id from admins where active and (role = 'owner' or $1 = any(permissions))`, [need]))
       await enqueue(this.db, 'send', { user_id: a.user_id, html }, { dedupe: `alert:${jobId}:${a.user_id}`, priority: 1 });
+  }
+
+  private async contact(userId: number) {
+    const u = await this.db.one('select * from users where id = $1', [userId]);
+    return u?.username ? '@' + esc(u.username) : `<a href="tg://user?id=${userId}">${esc(displayName(u ?? { id: userId }))}</a>`;
   }
 
   /** Смена статусов по расписанию и напоминания. */
   async schedule() {
     await requeueStuck(this.db);
+    await expireClaims(this.db);
+    const now = localTime(this.cfg.TIMEZONE);
+    if (Number(now.slice(11, 13)) >= BACKUP_HOUR) await enqueueBackup(this.db, now.slice(0, 10));
     for (const g of await this.db.rows(`update giveaways set status = 'active', updated_at = now() where status = 'scheduled' and starts_at <= now() and deleted_at is null returning id`))
       await this.db.query(`insert into audit_log (action, target) values ('giveaway.auto_start', $1)`, ['giveaway:' + g.id]);
     for (const g of await this.db.rows(`select id from giveaways where status = 'active' and ends_at <= now() and deleted_at is null`)) {

@@ -1,8 +1,9 @@
 import { GrammyError, type Api } from 'grammy';
 import type { Db, Q } from '../db.js';
-import { splitHtml, resultsText } from '../bot/texts.js';
+import { announceText, participateUrl, splitHtml, resultsText } from '../bot/texts.js';
 import { audit } from './audit.js';
 import { currentWinners } from './draw.js';
+import { openClaims } from './prizes.js';
 import { isMember } from './subscriptions.js';
 import { UserError, type Channel, type Giveaway, type Prize } from './types.js';
 
@@ -21,6 +22,8 @@ export interface GiveawayInput {
   starts_at: string; ends_at: string;
   channels: string[]; prizes: { title: string; description: string }[];
   base_tickets: number; tickets_per_referral: number; one_prize_per_user: boolean; referral_new_users_only: boolean;
+  /** Сколько часов победитель может отвечать; 0 = без срока */
+  claim_hours: number;
 }
 
 /** Находит канал и убеждается, что бот в нём администратор: иначе проверка подписки не работает. */
@@ -53,6 +56,7 @@ function validate(i: GiveawayInput) {
   for (const d of [i.starts_at, i.ends_at]) if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(d)) throw new UserError('Укажите даты начала и окончания');
   if (i.ends_at <= i.starts_at) throw new UserError('Дата окончания должна быть позже даты начала');
   for (const n of [i.base_tickets, i.tickets_per_referral]) if (!Number.isInteger(n) || n < 0 || n > 1000) throw new UserError('Количество билетов: целое число от 0 до 1000');
+  if (!Number.isInteger(i.claim_hours) || i.claim_hours < 0 || i.claim_hours > 720) throw new UserError('Срок ответа победителя: от 0 до 720 часов');
 }
 
 export async function saveGiveaway(db: Db, api: Api, botId: number, tz: string, actor: number, id: number | null, i: GiveawayInput): Promise<number> {
@@ -73,8 +77,8 @@ export async function saveGiveaway(db: Db, api: Api, botId: number, tz: string, 
       }
       const r = await q.query(`update giveaways set title=$2, description=$3, rules=$4, banner=$5, starts_at=$6::timestamp at time zone $8,
           ends_at=$7::timestamp at time zone $8, base_tickets=$9, tickets_per_referral=$10, one_prize_per_user=$11,
-          referral_new_users_only=$12, reminder_sent_at=null, updated_at=now() where id=$1 and status in ('draft','scheduled')`,
-        [gid, i.title.trim(), i.description, i.rules, i.banner, i.starts_at, i.ends_at, tz, i.base_tickets, i.tickets_per_referral, i.one_prize_per_user, i.referral_new_users_only]);
+          referral_new_users_only=$12, claim_hours=$13, reminder_sent_at=null, updated_at=now() where id=$1 and status in ('draft','scheduled')`,
+        [gid, i.title.trim(), i.description, i.rules, i.banner, i.starts_at, i.ends_at, tz, i.base_tickets, i.tickets_per_referral, i.one_prize_per_user, i.referral_new_users_only, i.claim_hours]);
       if (!r.rowCount) throw new UserError('Розыгрыш уже запущен. Обновите страницу');
       await q.query('delete from giveaway_channels where giveaway_id = $1', [gid]);
       for (const [n, c] of channels.entries())
@@ -128,6 +132,44 @@ export async function giveawayAction(db: Db, actor: number | null, id: number, a
   });
 }
 
+/** Пост о розыгрыше: в канал либо образцом в личные сообщения. */
+async function sendAnnounce(db: Db, api: Api, bot: string, tz: string, g: Giveaway, chatId: number) {
+  const prizes = await getPrizes(db, g.id);
+  const channels = await db.rows<Channel>('select * from giveaway_channels where giveaway_id = $1 order by position', [g.id]);
+  const text = (limit: number) => announceText(g, prizes, channels, tz, limit);
+  const o = { parse_mode: 'HTML' as const, reply_markup: { inline_keyboard: [[{ text: 'Участвовать', url: participateUrl(bot, g.id) }]] } };
+  try {
+    // подпись к картинке короче обычного сообщения: лимит Telegram 1024 символа
+    if (g.banner) await api.sendPhoto(chatId, g.banner, { ...o, caption: text(1000) });
+    else await api.sendMessage(chatId, text(4000), { ...o, link_preview_options: { is_disabled: true } });
+  } catch (e) {
+    if (e instanceof GrammyError) throw new UserError(`Telegram не принял анонс: ${e.description}. Проверьте картинку и право бота публиковать сообщения в канале`);
+    throw e;
+  }
+}
+const announceable = async (db: Db, id: number) => {
+  const g = await getGiveaway(db, id);
+  if (!g) throw new UserError('Розыгрыш не найден');
+  if (!isAccepting(g)) throw new UserError('Анонс можно опубликовать, пока розыгрыш идёт и не приостановлен');
+  return g;
+};
+export const sampleAnnounce = async (db: Db, api: Api, bot: string, tz: string, id: number, to: number) => sendAnnounce(db, api, bot, tz, await announceable(db, id), to);
+
+/** seen: сколько анонсов уже было на экране администратора. Двойное нажатие не создаст два поста. */
+export async function publishAnnounce(db: Db, api: Api, bot: string, tz: string, actor: number, id: number, seen: number) {
+  const g = await announceable(db, id);
+  const channel = (await db.one<Channel>('select * from giveaway_channels where giveaway_id = $1 order by position limit 1', [id]))!;
+  const claimed = await db.query('update giveaways set announce_count = announce_count + 1, announced_at = now() where id = $1 and announce_count = $2', [id, seen]);
+  if (!claimed.rowCount) throw new UserError('Анонс уже опубликован');
+  try { await sendAnnounce(db, api, bot, tz, g, channel.chat_id); }
+  catch (e) {
+    await db.query('update giveaways set announce_count = $2, announced_at = $3 where id = $1', [id, g.announce_count, g.announced_at]);
+    if (e instanceof UserError) throw e;
+    throw new UserError('Telegram не ответил. Проверьте канал: если анонса там нет, повторите');
+  }
+  await audit(db, actor, 'giveaway.announce', 'giveaway:' + id, { chat_id: channel.chat_id });
+}
+
 /** Публикует итоги в канале и ставит в очередь уведомления победителям и участникам. */
 export async function publishResults(db: Db, api: Api, actor: number, id: number) {
   const g = await getGiveaway(db, id);
@@ -150,14 +192,15 @@ export async function publishResults(db: Db, api: Api, actor: number, id: number
   for (const p of parts.slice(1)) await api.sendMessage(channel!.chat_id, p, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
   await db.tx(async (q) => {
     const d = winners[0]!.draw_id;
+    await openClaims(q, d, g.claim_hours);
     await q.query(`insert into jobs (kind, payload, priority, dedupe_key)
       select 'notify', jsonb_build_object('type','winner','user_id',user_id,'giveaway_id',giveaway_id,'draw_id',draw_id), 5, 'winner:'||draw_id||':'||user_id
-        from (select distinct user_id, giveaway_id, draw_id from winners where draw_id = $1) w on conflict (dedupe_key) do nothing`, [d]);
+        from (select distinct user_id, giveaway_id, draw_id from current_winners where draw_id = $1) w on conflict (dedupe_key) do nothing`, [d]);
     await q.query(`insert into jobs (kind, payload, priority, dedupe_key)
       select 'notify', jsonb_build_object('type','results','user_id',p.user_id,'giveaway_id',p.giveaway_id), 50, 'results:'||$2::bigint||':'||p.user_id
         from participants p join users u on u.id = p.user_id and not u.bot_blocked
        where p.giveaway_id = $1 and p.confirmed_at is not null and p.moderation <> 'disqualified'
-         and not exists (select 1 from winners w where w.draw_id = $2 and w.user_id = p.user_id) on conflict (dedupe_key) do nothing`, [id, d]);
+         and not exists (select 1 from current_winners w where w.draw_id = $2 and w.user_id = p.user_id) on conflict (dedupe_key) do nothing`, [id, d]);
     await audit(q, actor, 'results.publish', 'giveaway:' + id, { draw_id: d, chat_id: channel!.chat_id });
   });
 }
