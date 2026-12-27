@@ -4,7 +4,7 @@ import { announceText } from '../src/bot/texts.js';
 import { Db } from '../src/db.js';
 import { hashEntries, pickWinners } from '../src/domain/algorithm.js';
 import { createBackup, NOT_COPIED, restoreBackup } from '../src/domain/backup.js';
-import { currentWinners, drawProtocol, startDraw } from '../src/domain/draw.js';
+import { assignPrize, currentWinners, drawProtocol, startDraw } from '../src/domain/draw.js';
 import { getGiveaway, getPrizes, giveawayAction, publishAnnounce, publishResults } from '../src/domain/giveaways.js';
 import { replaceWinner, setDelivered } from '../src/domain/prizes.js';
 import { getChannels } from '../src/domain/subscriptions.js';
@@ -204,4 +204,40 @@ test('ночная копия ставится один раз в день, о �
   h.tg.fail = (m) => (m === 'sendDocument' ? { code: 500, description: 'Internal' } : undefined);
   await h.worker.drain();
   expect(h.tg.last(OWNER).text).toContain('копия не отправлена');
+});
+
+test('назначение привязано к ID, сохраняется при повторном выборе и видно в посте', async () => {
+  const gid = await h.giveaway();
+  await h.join(1, gid);
+  await h.join(2, gid);
+  const set = (key: string, place: number | null) => assignPrize(h.db, gid, OWNER, key, place);
+  await expect(set('@unknown', 1)).rejects.toThrow('не найден');
+  await expect(set('1', 99)).rejects.toThrow('место');
+  await set('1', 1);
+  await set('', null);
+  expect((await getGiveaway(h.db, gid))!.assignment).toBeNull();
+  await set('@USER2', 2);
+  await h.db.query("update users set username='renamed' where id=2");
+  await giveawayAction(h.db, OWNER, gid, 'finish');
+  await expect(set('1', 1)).rejects.toThrow('окончания');
+  for (const reason of ['', 'повторный выбор']) {
+    const draw = await startDraw(h.db, gid, OWNER, reason);
+    await h.worker.drain();
+    expect((await drawProtocol(h.db, draw))?.assignment).toEqual({ place: 2, user_id: 2 });
+    expect((await currentWinners(h.db, gid)).map(w => w.user_id)).toEqual([1, 2]);
+  }
+  await publishResults(h.db, h.bot.api, OWNER, gid);
+  expect(h.tg.last(CHANNEL).text).toContain('выбор организатора');
+});
+
+test('если назначенный участник отписался, место разыгрывается по действующим билетам', async () => {
+  const gid = await h.giveaway();
+  await h.join(1, gid);
+  await h.join(2, gid);
+  await assignPrize(h.db, gid, OWNER, '@user1', 1);
+  h.tg.members.delete(1);
+  await giveawayAction(h.db, OWNER, gid, 'finish');
+  await startDraw(h.db, gid, OWNER, '');
+  await h.worker.drain();
+  expect((await currentWinners(h.db, gid))[0]).toMatchObject({ place: 1, user_id: 2 });
 });

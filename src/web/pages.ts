@@ -2,7 +2,7 @@ import { GrammyError, InputFile } from 'grammy';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { saveAdmin } from '../domain/admins.js';
 import { audit } from '../domain/audit.js';
-import { currentWinners, drawProtocol, startDraw } from '../domain/draw.js';
+import { assignPrize, currentWinners, drawProtocol, startDraw } from '../domain/draw.js';
 import { getGiveaway, getPrizes, giveawayAction, isAccepting, publishAnnounce, publishResults, sampleAnnounce, sampleResults, saveGiveaway, type Action, type GiveawayInput } from '../domain/giveaways.js';
 import { enqueueBackup } from '../domain/jobs.js';
 import { replaceWinner, setDelivered } from '../domain/prizes.js';
@@ -195,6 +195,19 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
       ${mg && g.status === 'active' ? (g.is_paused ? act('resume', 'Возобновить') : act('pause', 'Приостановить', 'sec')) : ''}</div></div>
       ${next}
       ${['draft', 'scheduled'].includes(g.status) ? '' : html`<div class="tiles">${tile('Зарегистрировано', s.total, 'Все, кто открыл этот розыгрыш в боте')}${tile('Участвуют', s.active, 'Подписаны, их билеты действуют')}${tile('Не подписались', s.pending, 'Открыли бота, но подписку не подтвердили; билетов нет')}${tile('Отписались', s.inactive, 'Ушли из канала; билеты вернутся, если подпишутся до конца')}${tile('Ограничены', s.moderated, 'Ограничены или дисквалифицированы администратором')}${tile('Приглашений', s.refs, 'Приглашённые друзья, которые сейчас подписаны')}${tile('Билетов в игре', s.tickets, 'Из них случайно выбираются победители')}</div>`}
+      ${g.assignment || (dr && g.status === 'active' && g.ends_at > new Date()) ? html`<div class="card">
+        <h2>Выбор организатора</h2>
+        ${g.assignment ? html`<p>${g.assignment.place} место закреплено за <a href="/users/${g.assignment.user_id}">ID ${g.assignment.user_id}</a>.</p>` : ''}
+        ${dr && g.status === 'active' && g.ends_at > new Date() ? html`
+          <p class="mut">Можно закрепить одно место. Назначение видно в правилах и итогах. Если у участника не будет действующих билетов, место разыграется случайно. Уже отправленные анонсы придётся обновить вручную.</p>
+          <form method="post" action="/giveaways/${id}/assignment">${csrf(req)}
+            <label>Участник<input name="target" placeholder="@abcc или Telegram ID" required></label>
+            <label>Место<select name="place">${prizes.map(p => html`<option value="${p.place}">${p.place}. ${p.title}</option>`)}</select></label>
+            <button>${g.assignment ? 'Изменить назначение' : 'Закрепить место'}</button>
+          </form>
+          ${g.assignment ? html`<form method="post" action="/giveaways/${id}/assignment">${csrf(req)}<button class="sec" name="clear" value="yes">Снять назначение</button></form>` : ''}
+        ` : ''}
+      </div>` : ''}
       ${showPost ? html`<div class="card"><h2>Анонс в канал</h2>
         <p class="mut">${canAnnounce ? g.announced_at ? `Опубликован ${date(g.announced_at)}. Ближе к концу розыгрыша можно напомнить о нём ещё раз.` : 'Так пост увидят подписчики. Проверьте его и нажмите «Опубликовать».' : g.is_paused ? 'Розыгрыш приостановлен. Опубликовать анонс можно после возобновления.' : 'Так будет выглядеть пост. Пока его никто не видит: опубликовать можно, когда розыгрыш начнётся.'} Текст, призы и картинка берутся из розыгрыша, изменить их можно кнопкой «Изменить» вверху.</p>
         <div class="post">${g.banner ? /^https:/.test(g.banner) ? html`<span class="mut">[картинка: ${g.banner}]</span>\n\n` : html`<img src="/giveaways/${id}/banner" alt="Картинка розыгрыша">` : ''}${new Raw(announceText(g, prizes, channels, tz, g.banner ? 1000 : 4000))}<span class="fake">Участвовать</span></div>
@@ -205,7 +218,7 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
         ${winners.length ? html`<div class="scroll"><table class="win"><tr><th>Место</th><th>Победитель</th><th>Приз</th><th class="n">Билетов</th>${won.length ? html`<th>Ответ</th>` : ''}${dr && !running ? html`<th>Действия</th>` : ''}</tr>
           ${winners.map((w) => html`<tr><td>${w.place}<span class="m"> место</span></td><td><a href="/users/${w.user_id}">${name(w)}</a>${w.replaced ? html` <span class="badge">замена</span>` : ''}${w.bot_blocked ? html` <span class="badge warn">заблокировал бота</span>` : ''}${w.participant_status !== 'active' ? html` ${badge(P_STATUS[w.participant_status]!)}` : ''}</td><td>${w.prize}</td><td class="n"><span class="m">Билетов: </span>${num(w.tickets)}</td>${won.length ? html`<td>${w.claim ? badge(answer(w)) : ''}</td>` : ''}${dr && !running ? html`<td class="act">${manage(w)}</td>` : ''}</tr>`)}</table></div>
           ${prizes.length > winners.length ? html`<p class="mut">Участников меньше, чем призов: ${prizes.length - winners.length} мест не разыграно.</p>` : ''}<br>` : ''}
-        ${dr && !running && !completed ? html`<p class="mut">Сначала бот перепроверит подписку каждого участника и исключит недействительные билеты, затем выберет победителей случайно, с учётом билетов. Результат сначала увидите только вы: участникам он уйдёт, когда вы нажмёте «Отправить участникам».</p><form method="post" action="/giveaways/${id}/draw">${csrf(req)}<label class="chk"><input type="checkbox" name="confirm" value="yes" required><span>Приём участников окончен, модерация завершена</span></label><button>Выбрать победителей</button></form>` : ''}
+        ${dr && !running && !completed ? html`<p class="mut">Сначала бот перепроверит подписку каждого участника и исключит недействительные билеты, затем учтёт назначение организатора, если оно есть, и разыграет свободные места по билетам. Результат сначала увидите только вы: участникам он уйдёт, когда вы нажмёте «Отправить участникам».</p><form method="post" action="/giveaways/${id}/draw">${csrf(req)}<label class="chk"><input type="checkbox" name="confirm" value="yes" required><span>Приём участников окончен, модерация завершена</span></label><button>Выбрать победителей</button></form>` : ''}
         ${dr && completed && !running ? html`${g.results_published_at ? html`<p class="mut">Итоги опубликованы ${date(g.results_published_at)}.</p>` : html`<h2>Предпросмотр итогов</h2><p class="mut">Результат пока видят только администраторы. Так будет выглядеть пост в «${channels[0]?.title ?? ''}»:</p>
           <div class="post">${new Raw(resultsText(g, winners))}</div>
           <p class="mut">После отправки пост выйдет в канале, победители получат личное сообщение с кнопкой «Я на связи», а остальные участники — сообщение, что итоги подведены. Отозвать отправку нельзя.</p>
@@ -246,6 +259,12 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
     if (['finish', 'cancel', 'delete'].includes(a) && one(body(req).confirm) !== 'yes') throw new UserError('Действие не подтверждено');
     await giveawayAction(db, req.admin.user_id, id, a);
     return done(reply, a === 'delete' ? '/giveaways' : '/giveaways/' + id, names[a]);
+  });
+  app.post('/giveaways/:id/assignment', async (req, reply) => {
+    need(req, 'draw');
+    const id = paramId(req), b = body(req);
+    await assignPrize(db, id, req.admin.user_id, one(b.target), one(b.clear) === 'yes' ? null : Number(one(b.place)));
+    return done(reply, '/giveaways/' + id, 'Выбор организатора обновлён');
   });
   app.post('/giveaways/:id/draw', async (req, reply) => {
     need(req, 'draw');
