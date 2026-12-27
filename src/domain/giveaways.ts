@@ -223,3 +223,18 @@ export async function publishResults(db: Db, api: Api, actor: number, id: number
     await audit(q, actor, 'results.publish', 'giveaway:' + id, { draw_id: d, chat_id: channel!.chat_id });
   });
 }
+
+/** Новый черновик с теми же условиями и длительностью. Участники, итоги и выбор организатора не переносятся. */
+export async function copyGiveaway(db: Db, actor: number, id: number): Promise<number> {
+  return db.tx(async (q) => {
+    const n = (await q.query(`insert into giveaways (title, description, rules, banner, starts_at, ends_at, base_tickets, tickets_per_referral,
+        bonus_every, bonus_tickets, one_prize_per_user, referral_new_users_only, claim_hours, created_by)
+      select left(title, 190) || ' (копия)', description, rules, banner, date_trunc('minute', now()), date_trunc('minute', now()) + (ends_at - starts_at), base_tickets, tickets_per_referral,
+        bonus_every, bonus_tickets, one_prize_per_user, referral_new_users_only, claim_hours, $2 from giveaways where id = $1 and deleted_at is null returning id`, [id, actor])).rows[0]?.id;
+    if (!n) throw new UserError('Розыгрыш не найден');
+    await q.query('insert into giveaway_channels (giveaway_id, chat_id, title, url, position) select $2, chat_id, title, url, position from giveaway_channels where giveaway_id = $1', [id, n]);
+    await q.query('insert into prizes (giveaway_id, place, title, description) select $2, place, title, description from prizes where giveaway_id = $1', [id, n]);
+    await audit(q, actor, 'giveaway.copy', 'giveaway:' + n, { from: id });
+    return n;
+  });
+}

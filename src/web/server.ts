@@ -28,6 +28,7 @@ class Forbidden extends Error {}
 const nav = (a: Admin) => [
   { href: '/', label: 'Обзор' }, { href: '/giveaways', label: 'Розыгрыши' }, { href: '/users', label: 'Участники' }, { href: '/suspicious', label: 'Проверка' },
   ...(can(a, 'broadcast') ? [{ href: '/broadcasts', label: 'Рассылки' }] : []),
+  { href: '/status', label: 'Состояние' },
   ...(a.role === 'owner' ? [{ href: '/admins', label: 'Администраторы' }, { href: '/audit', label: 'Журнал' }, { href: '/settings', label: 'Настройки' }] : []),
 ];
 const safeEqual = (a: string, b: string) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && timingSafeEqual(x, y); };
@@ -122,4 +123,4 @@ export async function createServer(cfg: Config, db: Db, bot: Bot, log: Logger) {
 }
 
 /** Страница, с которой пришла форма: /giveaways/5/draw -> /giveaways/5 */
-const backTo = (req: FastifyRequest) => req.url.match(/^\/(?:users|giveaways)\/\d+/)?.[0] ?? '/' + (req.url.split('/')[1] ?? '').replace(/[^a-z]/g, '');
+const backTo = (req: FastifyRequest) => req.url.match(/^\/(?:giveaways\/\d+\/participants|(?:users|giveaways)\/\d+)/)?.[0] ?? '/' + (req.url.split('/')[1] ?? '').replace(/[^a-z]/g, '');

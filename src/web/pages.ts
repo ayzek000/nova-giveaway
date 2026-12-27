@@ -4,15 +4,17 @@ import { saveAdmin } from '../domain/admins.js';
 import { createAd, deleteAd, sourceLabel, sourceReport } from '../domain/ads.js';
 import { audit } from '../domain/audit.js';
 import { assignPrize, currentWinners, drawProtocol, startDraw } from '../domain/draw.js';
-import { getGiveaway, getPrizes, giveawayAction, isAccepting, publishAnnounce, publishResults, sampleAnnounce, sampleResults, saveGiveaway, type Action, type GiveawayInput } from '../domain/giveaways.js';
+import { copyGiveaway, getGiveaway, getPrizes, giveawayAction, isAccepting, publishAnnounce, publishResults, sampleAnnounce, sampleResults, saveGiveaway, type Action, type GiveawayInput } from '../domain/giveaways.js';
 import { enqueueBackup } from '../domain/jobs.js';
+import { ban, moderateMany, unban } from '../domain/moderation.js';
+import { checkAll } from '../domain/status.js';
 import { replaceWinner, setDelivered } from '../domain/prizes.js';
 import { announceText, resultsText } from '../bot/texts.js';
 import { getRank, leaderboard, referralStats } from '../domain/participants.js';
 import { getContact, getSettings, parseContact, saveContact, saveSettings, SETTINGS, type Settings } from '../domain/settings.js';
 import { getChannels } from '../domain/subscriptions.js';
 import { can, PERMISSIONS, UserError, type Giveaway } from '../domain/types.js';
-import { displayName, fmtDate } from '../util.js';
+import { displayName, esc, fmtDate, toCsv } from '../util.js';
 import { html, Raw, type V } from './html.js';
 import type { Ctx } from './server.js';
 
@@ -22,10 +24,10 @@ const R_STATUS: Record<string, [string, string]> = { pending: ['Ожидает',
 const badge = ([t, c]: [string, string]) => html`<span class="badge ${c}">${t}</span>`;
 const gBadge = (g: Giveaway) => g.is_paused ? badge(['Приостановлен', 'warn']) : badge(G_STATUS[g.status]!);
 const PERMISSION_HELP: Record<string, string> = {
-  moderation: 'Ограничивать, дисквалифицировать и восстанавливать участников, снимать отметки проверки.',
+  moderation: 'Ограничивать, дисквалифицировать и восстанавливать участников, вести чёрный список, выгружать участников в Excel, снимать отметки проверки.',
   giveaways: 'Создавать, менять, запускать, приостанавливать, завершать и отменять розыгрыши. Удаляет только владелец.',
   draw: 'Запускать выбор победителей, в том числе повторный, публиковать итоги в канале, скачивать протокол.',
-  broadcast: 'Отправлять сообщения сразу всем пользователям бота. Давайте только тем, кому доверяете.',
+  broadcast: 'Отправлять сообщения сразу всем пользователям бота и писать отдельным участникам. Давайте только тем, кому доверяете.',
 };
 const name = (u: any) => displayName({ ...u, id: u.user_id ?? u.id });
 const num = (n: number) => Number(n).toLocaleString('ru-RU');
@@ -46,6 +48,18 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
   const help = (title: string, items: [string, string][]) => html`<details class="help"><summary>${title}</summary><dl>${items.map(([t, d]) => html`<dt>${t}</dt><dd>${d}</dd>`)}</dl></details>`;
   const pageOf = (req: FastifyRequest) => Math.max(0, Math.trunc(Number((req.query as any).page)) || 0);
 
+  /** Новые люди по дням, последние 14 дней. gid = null: весь бот. */
+  const growth = async (gid: number | null): Promise<V> => {
+    const rows = await db.rows(`select to_char(d, 'DD.MM') as day, coalesce(x.n, 0) as n from generate_series((now() at time zone $1)::date - 13, (now() at time zone $1)::date, '1 day') d
+      left join (select (created_at at time zone $1)::date as day, count(*) as n from ${gid ? 'participants where giveaway_id = $2 and' : 'users where $2::bigint is null and'} created_at > now() - interval '15 days' group by 1) x on x.day = d::date order by d`, [tz, gid]);
+    const max = Math.max(...rows.map((x) => Number(x.n)));
+    if (!max) return '';
+    return html`<div class="card"><h2>${gid ? 'Новые участники' : 'Новые пользователи'} по дням</h2><p class="mut">За последние 14 дней. Наведите или нажмите на столбик, чтобы увидеть число.</p>
+      <div class="chart" data-max="${num(max)}">${rows.map((x) => html`<div tabindex="0" role="img" aria-label="${x.day}: ${x.n}" data-tip="${x.day}: ${num(x.n)}">${x.n ? html`<i style="height:${Math.max(2, Math.round(x.n / max * 100))}%"></i>` : ''}</div>`)}</div>
+      <div class="days" aria-hidden="true">${rows.map((x) => html`<span>${x.day}</span>`)}</div>
+      <details><summary>Показать таблицей</summary><table><tr><th>День</th><th class="n">Новых</th></tr>${rows.map((x) => html`<tr><td>${x.day}</td><td class="n">${num(x.n)}</td></tr>`)}</table></details></div>`;
+  };
+
   // ─── обзор ───
   app.get('/', async (req, reply) => {
     const s = (await db.one(`select (select count(*) from users) users,
@@ -59,12 +73,29 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
       (select count(*) from jobs where status = 'failed' and finished_at > now() - interval '24 hours') failed`))!;
     const list = await db.rows<Giveaway & { n: number }>(`select g.*, (select count(*) from participants p where p.giveaway_id = g.id and p.status = 'active') n
       from giveaways g where deleted_at is null and status in ('active','scheduled') order by status, ends_at limit 10`);
-    return view(req, reply, 'Обзор', html`<div class="top"><h1>Обзор</h1></div>
+    const open = await db.rows(`select g.id, g.title, g.results_published_at is not null published, exists (select 1 from draws where giveaway_id = g.id and status = 'completed') drawn,
+      (select count(*) from current_winners w join prize_claims c using (draw_id, place, user_id) where w.giveaway_id = g.id and c.delivered_at is null) waiting
+      from giveaways g where g.status = 'finished' and g.deleted_at is null order by g.id desc limit 20`);
+    const todo: [string, string, string][] = [
+      ...open.flatMap((g): [string, string, string][] => !g.drawn ? [[`«${g.title}»: выберите победителей`, '/giveaways/' + g.id, 'Выбрать']] : !g.published ? [[`«${g.title}»: итоги не отправлены участникам`, '/giveaways/' + g.id, 'Проверить']]
+        : g.waiting > 0 ? [[`«${g.title}»: не выдано призов: ${g.waiting}`, '/giveaways/' + g.id, 'Открыть']] : []),
+      ...(s.flagged > 0 ? [[`Ждут проверки участников: ${num(s.flagged)}`, '/suspicious', 'Проверить'] as [string, string, string]] : []),
+      ...(req.admin.role === 'owner' && !(await getContact(db)) ? [['Не указан ник администратора для победителей', '/settings', 'Указать'] as [string, string, string]] : [])];
+    return view(req, reply, 'Обзор', html`<div class="top"><h1>Обзор</h1><div class="row"><a class="btn sec" href="/status">Проверить бота</a>${can(req.admin, 'giveaways') ? html`<a class="btn" href="/giveaways/new">Создать розыгрыш</a>` : ''}</div></div>
+      ${todo.length ? html`<div class="card"><h2>Требует внимания</h2><ul class="todo">${todo.map(([t, href, b]) => html`<li><span>${t}</span><a class="btn sec" href="${href}">${b}</a></li>`)}</ul></div>` : ''}
       <div class="tiles">${tile('Пользователей', s.users, 'Все, кто хоть раз запустил бота')}${tile('Новых за 24 часа', s.new_users, 'Запустили бота впервые за последние сутки')}${tile('Активных участников', s.active, 'Подписаны на канал и участвуют в идущих розыгрышах')}${tile('Подтверждённых приглашений', s.refs, 'Друзья, которые подписались; за все розыгрыши')}${tile('Действующих билетов', s.tickets, 'За все розыгрыши, без снятых из-за отписки')}${tile('Ждут проверки', s.flagged, 'Отмечены системой, решение за вами в разделе «Проверка»')}${tile('Активных розыгрышей', s.giveaways, 'Идут сейчас, включая приостановленные')}</div>
       <div class="card"><h2>Текущие розыгрыши</h2>${list.length ? html`<div class="scroll"><table><tr><th>Название</th><th>Статус</th><th>Окончание</th><th class="n">Участников</th></tr>
         ${list.map((g) => html`<tr><td><a href="/giveaways/${g.id}">${g.title}</a></td><td>${gBadge(g)}</td><td>${date(g.ends_at)}</td><td class="n">${num(g.n)}</td></tr>`)}</table></div>`
       : html`<p class="mut">Нет активных розыгрышей. ${can(req.admin, 'giveaways') ? html`<a href="/giveaways/new">Создать розыгрыш</a>` : ''}</p>`}</div>
-      <p class="mut">Сообщений в очереди: ${num(s.queued)}. Не доставлено за 24 часа: ${num(s.failed)}. Обычно не доставляется тем, кто заблокировал бота.</p>`);
+      ${await growth(null)}<p class="mut">Сообщений в очереди: ${num(s.queued)}. Не доставлено за 24 часа: ${num(s.failed)}. Обычно не доставляется тем, кто заблокировал бота.</p>`);
+  });
+
+  app.get('/status', async (req, reply) => {
+    const list = await checkAll(cfg, db, bot.api, bot.botInfo.id), bad = list.filter((c) => c.state === 'bad').length, warn = list.filter((c) => c.state === 'warn').length;
+    const B: Record<string, [string, string]> = { ok: ['✓ Работает', 'ok'], warn: ['! Внимание', 'warn'], bad: ['✕ Ошибка', 'bad'] };
+    return view(req, reply, 'Состояние', html`<div class="top"><div><h1>Состояние бота</h1><span class="mut">Проверено только что. Открывайте перед запуском розыгрыша и если что-то работает не так.</span></div><a class="btn sec" href="/status">Проверить снова</a></div>
+      <div class="card next"><div><h2>${bad ? 'Есть ошибки' : warn ? 'Работает, но есть замечания' : 'Всё работает'}</h2><p>${bad ? 'Исправьте отмеченное красным, иначе розыгрыш может не сработать.' : warn ? 'Розыгрышу это не мешает, но лучше исправить.' : 'Можно запускать розыгрыш.'}</p></div></div>
+      <div class="card checks">${list.map((c) => html`<div><span>${badge(B[c.state]!)}</span><div><b>${c.title}</b><p>${c.text}</p></div></div>`)}</div>`);
   });
 
   // ─── розыгрыши ───
@@ -183,13 +214,13 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
     const canAd = mg && ['draft', 'scheduled', 'active'].includes(g.status);
     const pct = (n: number, of: number) => of ? html` <span class="mut">(${Math.round(n / of * 100)}%)</span>` : '';
     const missing = [...(channels.length ? [] : ['канал']), ...(prizes.length ? [] : ['призы']), ...(g.ends_at > new Date() ? [] : ['дату окончания в будущем'])];
-    const step = (title: string, text: V, button: V = '') => html`<div class="card next"><div><h2>${title}</h2><p>${text}</p></div>${button}</div>`;
+    const step = (title: string, text: V, button: V = '', done?: number) => html`<div class="card next"><div><h2>${title}</h2><p>${text}</p>${done === undefined ? '' : html`<div class="time" role="img" aria-label="Прошло ${Math.round(Math.min(1, done) * 100)}% срока"><i style="width:${Math.round(Math.min(1, Math.max(0, done)) * 100)}%"></i></div>`}</div>${button}</div>`;
     const next = g.status === 'draft' ? (missing.length
         ? step('Осталось заполнить', `Перед запуском укажите: ${missing.join(', ')}.`, mg ? html`<a class="btn" href="/giveaways/${id}/edit">Заполнить</a>` : '')
         : step('Всё готово к запуску', 'Проверьте условия и призы ниже: после запуска изменить призы, канал и билеты будет нельзя.', mg ? act('launch', 'Запустить') : ''))
       : g.status === 'scheduled' ? step('Ждём начала', `Розыгрыш начнётся сам ${date(g.starts_at)}.`)
       : g.status === 'active' && g.is_paused ? step('Приостановлен', 'Новые участники и билеты не принимаются. Накопленные билеты сохраняются, дата окончания не сдвигается.')
-      : g.status === 'active' ? step('Розыгрыш идёт', `Приём закончится сам ${date(g.ends_at)}. ${g.announced_at ? 'После этого здесь появится кнопка выбора победителей.' : 'Чтобы люди о нём узнали, опубликуйте анонс ниже.'}`)
+      : g.status === 'active' ? step('Розыгрыш идёт', `Приём закончится сам ${date(g.ends_at)}. ${g.announced_at ? 'После этого здесь появится кнопка выбора победителей.' : 'Чтобы люди о нём узнали, опубликуйте анонс ниже.'}`, '', (Date.now() - +g.starts_at) / (+g.ends_at - +g.starts_at))
       : g.status === 'finished' && !running && !completed ? step('Выберите победителей', 'Приём закончен. Проверьте отмеченных участников, если они есть, затем нажмите кнопку в блоке «Победители».')
       : g.status === 'finished' && completed && !running && !g.results_published_at ? step('Проверьте и отправьте итоги', 'Победители выбраны, но участники о них ещё не знают. Проверьте список и предпросмотр ниже, затем нажмите «Отправить участникам».')
       : won.length && !running && late ? step('Кто-то не ответил', `Не ответили в срок: ${late}. Можно подождать, написать лично или нажать «Заменить» рядом с победителем.`)
@@ -199,7 +230,8 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
     return view(req, reply, g.title, html`<div class="top"><div><h1>${g.title}</h1>${gBadge(g)} <span class="mut">${date(g.starts_at)} — ${date(g.finished_at ?? g.ends_at)}</span></div>
       <div class="row">${mg && ['draft', 'scheduled', 'active'].includes(g.status) ? html`<a class="btn sec" href="/giveaways/${id}/edit">Изменить</a>` : ''}
       ${mg && g.status === 'scheduled' ? act('unschedule', 'Вернуть в черновик', 'sec') : ''}
-      ${mg && g.status === 'active' ? (g.is_paused ? act('resume', 'Возобновить') : act('pause', 'Приостановить', 'sec')) : ''}</div></div>
+      ${mg && g.status === 'active' ? (g.is_paused ? act('resume', 'Возобновить') : act('pause', 'Приостановить', 'sec')) : ''}
+      ${mg ? html`<form method="post" action="/giveaways/${id}/copy">${csrf(req)}<button class="sec" title="Новый черновик с теми же условиями">Создать копию</button></form>` : ''}<a class="btn sec" href="/giveaways/${id}/participants">Участники</a></div></div>
       ${next}
       ${['draft', 'scheduled'].includes(g.status) ? '' : html`<div class="tiles">${tile('Зарегистрировано', s.total, 'Все, кто открыл этот розыгрыш в боте')}${tile('Участвуют', s.active, 'Подписаны, их билеты действуют')}${tile('Не подписались', s.pending, 'Открыли бота, но подписку не подтвердили; билетов нет')}${tile('Отписались', s.inactive, 'Ушли из канала; билеты вернутся, если подпишутся до конца')}${tile('Ограничены', s.moderated, 'Ограничены или дисквалифицированы администратором')}${tile('Приглашений', s.refs, 'Приглашённые друзья, которые сейчас подписаны')}${tile('Билетов в игре', s.tickets, 'Из них случайно выбираются победители')}</div>`}
       ${g.assignment || (dr && g.status === 'active' && g.ends_at > new Date()) ? html`<div class="card">
@@ -241,6 +273,7 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
           ${sources.map((x) => { const link = x.ad ? `https://t.me/${bot.botInfo.username}?start=a_${x.ad.code}` : ''; return html`<tr><td><b>${x.label}</b>${x.ad ? html`<br><code>${link}</code><div class="row"><button type="button" class="sec small" data-copy="${link}" hidden>Скопировать</button>${mg && !x.came ? html`<form method="post" action="/giveaways/${id}/ads/delete">${csrf(req)}<input type="hidden" name="ad" value="${x.ad.id}"><button class="sec small">Удалить</button></form>` : ''}</div>` : ''}</td><td class="n"><span class="m">Пришли: </span>${num(x.came)}</td><td class="n"><span class="m">Подписались: </span>${num(x.subscribed)}${pct(x.subscribed, x.came)}</td><td class="n"><span class="m">Участвуют: </span>${num(x.active)}</td><td class="n"><span class="m">Их друзья: </span>${num(x.friends)}</td></tr>`; })}</table>` : ''}
         ${help('Что значат столбцы', [['Пришли', 'Впервые открыли этот розыгрыш по ссылке. Человек считается один раз, по первой ссылке.'], ['Подписались', 'Подтвердили подписку на канал. Сюда входят и те, кто был подписан раньше: Telegram не сообщает боту, когда человек подписался.'], ['Участвуют', 'Подписаны сейчас. Если число сильно меньше соседнего, люди подписались и ушли.'], ['Их друзья', 'Подтверждённые друзья, которых привели уже эти люди. Сами друзья считаются в строке «По ссылкам друзей».']])}</div>` : ''}
       ${help('Что значат статусы и кнопки', [['Черновик', 'Участники его не видят, менять можно всё.'], ['Запланирован', 'Запущен, но дата начала ещё не наступила. Начнётся сам.'], ['Активен', 'Бот принимает участников и начисляет билеты.'], ['Приостановлен', 'Новые участники и билеты временно не принимаются, накопленные билеты сохраняются. Дата окончания не сдвигается.'], ['Завершён', 'Приём закрыт, можно выбирать победителей и публиковать итоги.'], ['Отменён', 'Закрыт без победителей, вернуть нельзя.'], ['Кнопка «Изменить»', 'В черновике доступны все поля. После старта только название, описание, правила, баннер и дата окончания.'], ['Я на связи', 'Кнопка, которую бот присылает победителю. Если он молчит, бот один раз напомнит до конца срока. Нажал — в столбце «Ответ» появится «На связи», а вам придёт сообщение.'], ['Приз выдан', 'Отметка для вас, чтобы не выдать приз дважды. Участник её не видит. Выданный приз нельзя передать другому, пока отметка не снята.'], ['Заменить', 'Выбирает нового победителя на одно место, если прежний не ответил, отказался или нарушил правила.'], ['Выбрать всех заново', 'Меняет сразу всех победителей. Нужно редко, например если до выбора забыли исключить накрутку.'], ['Протокол JSON', 'Список билетов и случайное число, по которым можно проверить честность выбора. Содержит Telegram ID, целиком не публикуйте.']])}
+      ${await growth(id)}
       <div class="cols"><div class="card"><h2>Условия</h2><dl><dt>Канал</dt><dd>${channels.length ? channels.map((c) => html`<a href="${c.url}" rel="noreferrer">${c.title}</a><br>`) : 'не указан'}</dd><dt>Билетов за участие</dt><dd>${g.base_tickets}</dd><dt>За приглашение</dt><dd>${g.tickets_per_referral}</dd><dt>Бонус</dt><dd>${g.bonus_every ? `ещё ${g.bonus_tickets} за каждые ${g.bonus_every} друзей` : 'нет'}</dd><dt>Призов на человека</dt><dd>${g.one_prize_per_user ? 'не больше одного' : 'без ограничений'}</dd><dt>Срок ответа</dt><dd>${g.claim_hours ? `${g.claim_hours} ч после публикации итогов` : 'без срока'}</dd><dt>Кого засчитывать</dt><dd>${g.referral_new_users_only ? 'только новых для бота' : 'всех приглашённых'}</dd><dt>Призы</dt><dd>${prizes.length ? prizes.map((p) => html`${p.place}. ${p.title}${p.description ? html` <span class="mut">${p.description}</span>` : ''}<br>`) : 'не указаны'}</dd></dl>
         ${mg && g.status === 'active' ? confirmAct('finish', 'Завершить розыгрыш', 'Остановить регистрацию и начисления. Возобновить их будет нельзя.') : ''}
         ${mg && ['draft', 'scheduled', 'active'].includes(g.status) ? confirmAct('cancel', 'Отменить розыгрыш', 'Отменить без выбора победителей. Вернуть розыгрыш будет нельзя.') : ''}
@@ -248,20 +281,54 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
       <div class="card"><h2>Лучшие по приглашениям</h2>${top.rows.length ? html`<table><tr><th>Место</th><th>Участник</th><th class="n">Приглашений</th></tr>${top.rows.map((r) => html`<tr><td>${r.rank}</td><td><a href="/users/${r.user_id}">${name(r)}</a></td><td class="n">${num(r.confirmed_referrals)}</td></tr>`)}</table>` : html`<p class="mut">Участников пока нет.</p>`}<p><br><a href="/giveaways/${id}/participants">Все участники</a></p></div></div>`, { refresh: running ? 5 : undefined });
   });
 
+  const SORT: Record<string, [string, string]> = { refs: ['Сначала больше друзей', 'p.confirmed_referrals desc, p.last_referral_at, p.user_id'], tickets: ['Сначала больше билетов', 'p.tickets desc, p.user_id'], new: ['Сначала новые', 'p.created_at desc, p.user_id'] };
+  const pick = (req: FastifyRequest) => {
+    const v = req.query as Record<string, unknown>, q = one(v.q).trim().replace(/^@/, '').slice(0, 100), status = P_STATUS[one(v.status)] ? one(v.status) : '', source = one(v.source).slice(0, 60), sort = Object.hasOwn(SORT, one(v.sort)) ? one(v.sort) : 'refs';
+    return { q, status, source, sort, qs: new URLSearchParams({ q, status, source, sort }).toString(),
+      where: `p.giveaway_id = $1 and ($2 = '' or p.status = $2) and ($3 = '' or p.source = $3) and ($4 = '' or u.id::text = $4 or lower(u.username) like $5 or lower(concat_ws(' ', u.first_name, u.last_name)) like $5)`,
+      args: [paramId(req), status, source, q, q.toLowerCase().replace(/[\\%_]/g, '\\$&') + '%'] };
+  };
+  const adNames = async (id: number) => new Map((await db.rows('select id, title from ad_links where giveaway_id = $1', [id])).map((a) => ['ad:' + a.id, a.title as string]));
+
   app.get('/giveaways/:id/participants', async (req, reply) => {
-    const id = paramId(req), size = 50, st = String((req.query as any).status ?? '');
+    const id = paramId(req), size = 50, f = pick(req), mod = can(req.admin, 'moderation');
     const g = await getGiveaway(db, id);
     if (!g) throw new UserError('Розыгрыш не найден');
-    const filter = P_STATUS[st] ? st : null;
-    const total = (await db.one('select count(*) n from participants where giveaway_id=$1 and ($2::text is null or status=$2)', [id, filter]))!.n;
+    const from = `from participants p join users u on u.id = p.user_id where ${f.where}`;
+    const [ads, sources, total] = await Promise.all([adNames(id), db.rows('select distinct source from participants where giveaway_id = $1 order by 1', [id]), db.one(`select count(*) n ${from}`, f.args).then((x) => Number(x!.n))]);
     const n = Math.max(1, Math.ceil(total / size)), page = Math.min(pageOf(req), n - 1);
-    const rows = await db.rows(`select p.*, u.username, u.first_name, u.last_name from participants p join users u on u.id=p.user_id
-      where giveaway_id=$1 and ($2::text is null or status=$2) order by confirmed_referrals desc, last_referral_at, p.user_id limit $3 offset $4`, [id, filter, size, page * size]);
-    return view(req, reply, 'Участники', html`<div class="top"><div><h1>Участники</h1><a href="/giveaways/${id}">${g.title}</a></div>
-      <form class="row"><select name="status" aria-label="Статус" style="width:auto;margin:0"><option value="">Все статусы</option>${Object.entries(P_STATUS).map(([k, v]) => html`<option value="${k}" ${k === filter ? 'selected' : ''}>${v[0]}</option>`)}</select><button class="sec">Показать</button></form></div>
-      <div class="card"><div class="scroll"><table><tr><th>Участник</th><th>Статус</th><th class="n">Приглашений</th><th class="n">Билетов</th><th>Регистрация</th></tr>
-      ${rows.map((p) => html`<tr><td><a href="/users/${p.user_id}">${name(p)}</a></td><td>${badge(P_STATUS[p.status]!)}</td><td class="n">${num(p.confirmed_referrals)}</td><td class="n">${num(p.status === 'active' ? p.tickets : 0)}</td><td>${date(p.created_at)}</td></tr>`)}</table></div>${rows.length ? '' : html`<p class="mut">Никого не найдено.</p>`}
-      ${pager(page, n, (p) => `/giveaways/${id}/participants?status=${filter ?? ''}&page=${p}`)}${help('Что значат статусы и столбцы', [['Участвует', 'Подписан, билеты действуют.'], ['Не подписан', 'Запустил бота, но подписку ещё не подтвердил. Билетов нет.'], ['Отписался', 'Участвовал, но ушёл из канала. Билеты вернутся, если подпишется до конца розыгрыша.'], ['Ограничен', 'Временно отстранён администратором, билеты не действуют.'], ['Дисквалифицирован', 'Исключён администратором, но его можно восстановить.'], ['Приглашений', 'Друзья, которые подписались и остаются в канале.'], ['Билетов', 'Действующие сейчас билеты.']])}</div>`);
+    const rows = await db.rows(`select p.*, u.username, u.first_name, u.last_name, u.needs_review ${from} order by ${SORT[f.sort]![1]} limit $6 offset $7`, [...f.args, size, page * size]);
+    const src = (x: string) => ads.get(x) ?? sourceLabel(x);
+    return view(req, reply, 'Участники', html`<div class="top"><div><h1>Участники</h1><a href="/giveaways/${id}">← ${g.title}</a></div>${mod ? html`<a class="btn sec" href="/giveaways/${id}/participants.csv?${f.qs}">Скачать для Excel</a>` : ''}</div>
+      <div class="card"><form class="row filters"><input name="q" value="${f.q}" placeholder="Имя, username или ID" aria-label="Поиск"><select name="status" aria-label="Статус"><option value="">Все статусы</option>${Object.entries(P_STATUS).map(([k, v]) => html`<option value="${k}" ${k === f.status ? 'selected' : ''}>${v[0]}</option>`)}</select>
+        <select name="source" aria-label="Источник"><option value="">Все источники</option>${sources.map((x) => html`<option value="${x.source}" ${x.source === f.source ? 'selected' : ''}>${src(x.source)}</option>`)}</select>
+        <select name="sort" aria-label="Порядок">${Object.entries(SORT).map(([k, v]) => html`<option value="${k}" ${k === f.sort ? 'selected' : ''}>${v[0]}</option>`)}</select><button>Показать</button></form>
+      <p class="mut">Найдено: ${num(total)}</p>
+      ${rows.length ? html`<div class="scroll"><table><tr>${mod ? html`<th class="ck"><input type="checkbox" data-all hidden aria-label="Отметить всех на странице"></th>` : ''}<th>Участник</th><th>Статус</th><th class="n">Приглашений</th><th class="n">Билетов</th><th>Источник</th><th>Регистрация</th></tr>
+      ${rows.map((p) => html`<tr>${mod ? html`<td class="ck"><input type="checkbox" name="users" value="${p.user_id}" form="bulk" aria-label="Отметить ${name(p)}"></td>` : ''}<td><a href="/users/${p.user_id}">${name(p)}</a>${p.needs_review ? html` ${badge(['Проверить', 'warn'])}` : ''}</td><td>${badge(P_STATUS[p.status]!)}</td><td class="n">${num(p.confirmed_referrals)}</td><td class="n">${num(p.status === 'active' ? p.tickets : 0)}</td><td>${src(p.source)}</td><td>${date(p.created_at)}</td></tr>`)}</table></div>` : html`<p class="mut">Никого не найдено.</p>`}
+      ${pager(page, n, (p) => `/giveaways/${id}/participants?${f.qs}&page=${p}`)}</div>
+      ${mod && rows.length ? html`<form class="card" id="bulk" method="post" action="/giveaways/${id}/participants/moderate">${csrf(req)}<h2>Действие с отмеченными</h2><p class="mut"><span data-picked>Отметьте участников галочками в таблице.</span> Каждый получит сообщение с причиной. Решение действует только в этом розыгрыше, его можно отменить.</p>
+        <div class="two"><label>Действие<select name="moderation"><option value="restricted">Временно ограничить</option><option value="disqualified">Дисквалифицировать</option><option value="none">Восстановить участие</option></select></label><label>Причина<input name="reason" required maxlength="300" placeholder="Приглашения с поддельных аккаунтов"></label></div><button class="bad">Применить к отмеченным</button></form>` : ''}
+      ${help('Что значат статусы и столбцы', [['Участвует', 'Подписан, билеты действуют.'], ['Не подписан', 'Запустил бота, но подписку ещё не подтвердил. Билетов нет.'], ['Отписался', 'Участвовал, но ушёл из канала. Билеты вернутся, если подпишется до конца розыгрыша.'], ['Ограничен', 'Временно отстранён администратором, билеты не действуют.'], ['Дисквалифицирован', 'Исключён администратором, но его можно восстановить.'], ['Приглашений', 'Друзья, которые подписались и остаются в канале.'], ['Билетов', 'Действующие сейчас билеты.'], ['Источник', 'Откуда человек впервые пришёл в этот розыгрыш.']])}`);
+  });
+  app.get('/giveaways/:id/participants.csv', async (req, reply) => {
+    need(req, 'moderation');
+    const id = paramId(req), f = pick(req), ads = await adNames(id);
+    const rows = await db.rows(`select p.*, u.username, u.first_name, u.last_name from participants p join users u on u.id = p.user_id where ${f.where} order by ${SORT[f.sort]![1]}`, f.args);
+    await audit(db, req.admin.user_id, 'participants.export', 'giveaway:' + id, { rows: rows.length });
+    return reply.header('content-disposition', `attachment; filename="participants-${id}.csv"`).type('text/csv; charset=utf-8').send(toCsv([['Telegram ID', 'Username', 'Имя', 'Статус', 'Приглашений', 'Билетов', 'Источник', 'Регистрация'],
+      ...rows.map((p) => [p.user_id, p.username ?? '', [p.first_name, p.last_name].filter(Boolean).join(' '), P_STATUS[p.status]![0], p.confirmed_referrals, p.status === 'active' ? p.tickets : 0, ads.get(p.source) ?? sourceLabel(p.source), date(p.created_at)])]));
+  });
+  app.post('/giveaways/:id/participants/moderate', async (req, reply) => {
+    need(req, 'moderation');
+    const id = paramId(req), b = body(req);
+    const n = await moderateMany(db, req.admin.user_id, id, many(b.users).map(idOf), one(b.moderation), one(b.reason));
+    return done(reply, `/giveaways/${id}/participants`, `Готово. Изменено участников: ${n}`);
+  });
+  app.post('/giveaways/:id/copy', async (req, reply) => {
+    need(req, 'giveaways');
+    const n = await copyGiveaway(db, req.admin.user_id, paramId(req));
+    return done(reply, `/giveaways/${n}/edit`, 'Черновик создан. Проверьте название и сроки, затем сохраните');
   });
 
   app.post('/giveaways/:id/action', async (req, reply) => {
@@ -349,12 +416,12 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
 
   // ─── участники ───
   app.get('/users', async (req, reply) => {
-    const q = String((req.query as any).q ?? '').trim().replace(/^@/, '');
+    const q = String((req.query as any).q ?? '').trim().replace(/^@/, ''), banned = one((req.query as any).banned) === '1';
     const like = q.toLowerCase().replace(/[\\%_]/g, '\\$&') + '%';
     const rows = await db.rows(`select u.*, (select count(*) from referrals r where r.inviter_id=u.id and r.status='confirmed') refs from users u
-      where $1 = '' or u.id::text = $1 or lower(u.username) like $2 or lower(concat_ws(' ', u.first_name, u.last_name)) like $2 order by u.created_at desc limit 50`, [q, like]);
-    return view(req, reply, 'Участники', html`<div class="top"><h1>Участники</h1><form class="row"><input name="q" value="${q}" placeholder="Telegram ID, username или имя" aria-label="Поиск" style="width:280px;margin:0"><button>Найти</button></form></div>
-      <div class="card">${rows.length ? html`<div class="scroll"><table><tr><th>Пользователь</th><th>Telegram ID</th><th class="n">Приглашений</th><th>Регистрация</th><th></th></tr>${rows.map((u) => html`<tr><td><a href="/users/${u.id}">${name(u)}</a></td><td>${u.id}</td><td class="n">${num(u.refs)}</td><td>${date(u.created_at)}</td><td>${u.needs_review ? badge(['Проверить', 'warn']) : ''}</td></tr>`)}</table></div>${rows.length === 50 ? html`<p class="mut"><br>Показаны последние 50. Уточните поиск.</p>` : ''}` : html`<p class="mut">Никого не найдено.</p>`}</div>`);
+      where (not $3 or u.banned_at is not null) and ($1 = '' or u.id::text = $1 or lower(u.username) like $2 or lower(concat_ws(' ', u.first_name, u.last_name)) like $2) order by u.created_at desc limit 50`, [q, like, banned]);
+    return view(req, reply, 'Участники', html`<div class="top"><h1>Участники</h1><form class="row"><input name="q" value="${q}" placeholder="Telegram ID, username или имя" aria-label="Поиск" style="width:280px;margin:0"><button>Найти</button><a class="btn sec" href="${banned ? '/users' : '/users?banned=1'}">${banned ? 'Все участники' : 'Чёрный список'}</a></form></div>
+      <div class="card">${rows.length ? html`<div class="scroll"><table><tr><th>Пользователь</th><th>Telegram ID</th><th class="n">Приглашений</th><th>Регистрация</th><th></th></tr>${rows.map((u) => html`<tr><td><a href="/users/${u.id}">${name(u)}</a></td><td>${u.id}</td><td class="n">${num(u.refs)}</td><td>${date(u.created_at)}</td><td>${u.banned_at ? badge(['Чёрный список', 'bad']) : u.needs_review ? badge(['Проверить', 'warn']) : ''}</td></tr>`)}</table></div>${rows.length === 50 ? html`<p class="mut"><br>Показаны последние 50. Уточните поиск.</p>` : ''}` : html`<p class="mut">Никого не найдено.</p>`}</div>`);
   });
 
   app.get('/users/:id', async (req, reply) => {
@@ -381,10 +448,13 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
           <label>Причина<small>Бот отправит её участнику, пишите понятно и вежливо. Причина сохранится в журнале. Пример: «Приглашения с поддельных аккаунтов».</small><input name="reason" required maxlength="500"></label><label>Ограничить до<small>Нужно только для временного ограничения: в это время участие вернётся само. Если оставить пустым, снимать придётся вручную. Часовой пояс: ${tz}.</small><input type="datetime-local" name="until"></label><button>Применить</button></form></details>` : ''}</div>`);
     }
     const K: Record<string, string> = { low: '', medium: 'warn', high: 'bad' };
-    return view(req, reply, name(u), html`<div class="top"><div><h1>${name(u)}</h1>${u.needs_review ? badge(['Нужна проверка', 'warn']) : ''}</div></div>
+    return view(req, reply, name(u), html`<div class="top"><div><h1>${name(u)}</h1>${u.needs_review ? badge(['Нужна проверка', 'warn']) : ''} ${u.banned_at ? badge(['Чёрный список', 'bad']) : ''}</div></div>
       ${u.needs_review ? html`<div class="card"><h2>Отмечен для проверки</h2><p>${u.review_reason}</p>${mod ? html`<form method="post" action="/users/${id}/approve">${csrf(req)}<button>Подтвердить участие</button> <span class="mut">Снимет отметку и закроет события ниже.</span></form>` : ''}</div>` : ''}
       <div class="cols"><div class="card"><h2>Профиль</h2><dl><dt>Telegram ID</dt><dd>${u.id}</dd><dt>Имя</dt><dd>${[u.first_name, u.last_name].filter(Boolean).join(' ') || '—'}</dd><dt>Username</dt><dd>${u.username ? '@' + u.username : '—'}</dd><dt>Регистрация</dt><dd>${date(u.created_at)}</dd><dt>Источник</dt><dd>${u.ad ? 'реклама: ' + u.ad : sourceLabel(u.source)}</dd><dt>Пригласил</dt><dd>${u.first_inviter_id ? html`<a href="/users/${u.first_inviter_id}">${name({ id: u.first_inviter_id, username: u.iu, first_name: u.ifn, last_name: u.iln })}</a>` : '—'}</dd><dt>Бот</dt><dd>${u.bot_blocked ? 'заблокирован пользователем' : 'доступен'}</dd>
         <dt>Подписка</dt><dd>${subs.length ? subs.map((s) => html`${s.title ?? s.chat_id}: ${s.is_member ? 'да' : 'нет'}, проверено ${date(s.checked_at)}<br>`) : 'не проверялась'}</dd></dl></div>${cards}</div>
+      <div class="cols">${can(req.admin, 'broadcast') ? html`<div class="card"><h2>Написать участнику</h2>${u.bot_blocked ? html`<p class="mut">Участник заблокировал бота, сообщение не дойдёт.</p>` : html`<form method="post" action="/users/${id}/message">${csrf(req)}<label>Сообщение<small>Придёт от имени бота. Ответить через бота нельзя, поэтому укажите, куда писать.</small><textarea name="text" required maxlength="3000"></textarea></label><button>Отправить</button></form>`}</div>` : ''}
+      ${mod ? html`<div class="card"><h2>Чёрный список</h2>${u.banned_at ? html`<p>В списке с ${date(u.banned_at)}. Причина: ${u.ban_reason}</p><form method="post" action="/users/${id}/unban">${csrf(req)}<button class="sec">Убрать из чёрного списка</button></form>`
+        : html`<form method="post" action="/users/${id}/ban">${csrf(req)}<label>Причина<small>Человек будет исключён из текущих розыгрышей и не сможет участвовать в новых. Причину он увидит. Уже выбранных победителей это не меняет. Отменить можно в любой момент.</small><input name="reason" required minlength="3" maxlength="300"></label><button class="bad">Добавить в чёрный список</button></form>`}</div>` : ''}</div>
       ${events.length ? html`<div class="card"><h2>Подозрительные события</h2><div class="scroll"><table>${events.map((e) => html`<tr><td>${date(e.created_at)}</td><td><span class="badge ${K[e.severity]}">${{ low: 'слабый', medium: 'средний', high: 'сильный' }[e.severity as string]}</span></td><td>${e.reason}</td><td class="mut">${e.resolved_at ? 'проверено' : ''}</td></tr>`)}</table></div></div>` : ''}
       <div class="card"><h2>История приглашений</h2>${help('Что значат статусы', [['Засчитано', 'Друг подписан, билет начислен.'], ['Ожидает', 'Друг открыл бота, но ещё не подписался.'], ['Снято', 'Друг отписался или исключён, билет не действует.'], ['Не подлежит зачёту', 'Друг уже участвовал в розыгрышах бота раньше либо пригласивший был дисквалифицирован.']])}${invited.length ? html`<div class="scroll"><table><tr><th>Приглашённый</th><th>Розыгрыш</th><th>Статус</th><th>Перешёл</th><th>Засчитан</th></tr>${invited.map((r) => html`<tr><td><a href="/users/${r.invitee_id}">${name({ ...r, id: r.invitee_id })}</a></td><td>${r.title}</td><td>${badge(R_STATUS[r.status]!)}</td><td>${date(r.created_at)}</td><td>${date(r.confirmed_at)}</td></tr>`)}</table></div>` : html`<p class="mut">Приглашений нет.</p>`}</div>
       ${history.length ? html`<div class="card"><h2>Действия администраторов</h2><div class="scroll"><table>${history.map((h) => html`<tr><td>${date(h.created_at)}</td><td>${h.name ?? 'Система'}</td><td>${h.action}</td><td>${h.details.reason ?? ''}</td></tr>`)}</table></div></div>` : ''}`);
@@ -398,6 +468,26 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
     if (until && !/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(until)) throw new UserError('Неверная дата');
     await db.query(`select moderate_participant($1,$2,$3,$4,$5::timestamp at time zone $6,$7)`, [idOf(one(b.giveaway_id)), id, m, reason, m === 'restricted' && until ? until : null, tz, req.admin.user_id]);
     return done(reply, '/users/' + id, m === 'none' ? 'Участие восстановлено' : m === 'restricted' ? 'Участие ограничено' : 'Участник дисквалифицирован');
+  });
+  app.post('/users/:id/ban', async (req, reply) => {
+    need(req, 'moderation');
+    await ban(db, req.admin.user_id, paramId(req), one(body(req).reason));
+    return done(reply, '/users/' + paramId(req), 'Добавлен в чёрный список');
+  });
+  app.post('/users/:id/unban', async (req, reply) => {
+    need(req, 'moderation');
+    await unban(db, req.admin.user_id, paramId(req));
+    return done(reply, '/users/' + paramId(req), 'Убран из чёрного списка');
+  });
+  app.post('/users/:id/message', async (req, reply) => {
+    need(req, 'broadcast');
+    const id = paramId(req), text = one(body(req).text).replace(/\r/g, '').trim();
+    if (!text || text.length > 3000) throw new UserError('Текст сообщения: от 1 до 3000 символов');
+    if (!(await db.one('select 1 from users where id = $1', [id]))) throw new UserError('Участник не найден');
+    try { await bot.api.sendMessage(id, `✉️ <b>Сообщение от администратора</b>\n\n${esc(text)}`, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } }); }
+    catch (e) { if (e instanceof GrammyError) throw new UserError(e.error_code === 403 ? 'Участник заблокировал бота, сообщение не доставлено' : 'Telegram не принял сообщение: ' + e.description); throw e; }
+    await audit(db, req.admin.user_id, 'user.message', 'user:' + id, { text });
+    return done(reply, '/users/' + id, 'Сообщение отправлено');
   });
   app.post('/users/:id/approve', async (req, reply) => {
     need(req, 'moderation');
@@ -486,7 +576,7 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
   app.get('/audit', async (req, reply) => {
     need(req, 'owner');
     const page = pageOf(req), rows = await db.rows('select a.*, ad.name from audit_log a left join admins ad on ad.user_id=a.actor_id order by a.id desc limit 51 offset $1', [page * 50]);
-    return view(req, reply, 'Журнал', html`<div class="top"><div><h1>Журнал действий</h1><span class="mut">Кто, когда и что сделал в панели, а также события самой системы. Записи нельзя изменить или удалить. Коды в столбце «Действие»: giveaway — розыгрыш, participant — участник, draw — выбор победителей, winner — замена победителя, prize — выдача приза, ad — рекламная ссылка, backup — резервная копия, results — публикация итогов, broadcast — рассылка, admin — вход и права, settings — настройки.</span></div></div><div class="card"><div class="scroll"><table><tr><th>Дата</th><th>Кто</th><th>Действие</th><th>Объект</th><th>Подробности</th></tr>
+    return view(req, reply, 'Журнал', html`<div class="top"><div><h1>Журнал действий</h1><span class="mut">Кто, когда и что сделал в панели, а также события самой системы. Записи нельзя изменить или удалить. Коды в столбце «Действие»: giveaway — розыгрыш, participant — участник, participants — выгрузка в Excel, user — чёрный список и личные сообщения, draw — выбор победителей, winner — замена победителя, prize — выдача приза, ad — рекламная ссылка, backup — резервная копия, results — публикация итогов, broadcast — рассылка, admin — вход и права, settings — настройки.</span></div></div><div class="card"><div class="scroll"><table><tr><th>Дата</th><th>Кто</th><th>Действие</th><th>Объект</th><th>Подробности</th></tr>
       ${rows.slice(0, 50).map((r) => html`<tr><td>${date(r.created_at)}</td><td>${r.name ?? r.actor_id ?? 'Система'}</td><td>${r.action}</td><td>${r.target}</td><td><pre>${Object.keys(r.details).length ? JSON.stringify(r.details).slice(0, 600) : ''}</pre></td></tr>`)}</table></div>${pager(page, rows.length > 50 ? page + 2 : page + 1, (p) => '/audit?page=' + p)}</div>`);
   });
   app.get('/settings', async (req, reply) => {

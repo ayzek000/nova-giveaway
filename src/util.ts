@@ -59,3 +59,9 @@ export const fmtDate = (d: Date | string, tz: string) =>
 
 /** Текущее время в часовом поясе: YYYY-MM-DD HH:MM */
 export const localTime = (tz: string, d = new Date()) => new Intl.DateTimeFormat('sv-SE', { timeZone: tz, dateStyle: 'short', timeStyle: 'short' }).format(d);
+
+/** CSV для Excel: точка с запятой и BOM. Апостроф не даёт имени вида «=…» выполниться как формула. */
+export const toCsv = (rows: unknown[][]) => '\ufeff' + rows.map((r) => r.map((v) => {
+  const s = String(v ?? '');
+  return '"' + (typeof v === 'string' && /^[=+\-@\t\r]/.test(s) ? "'" + s : s).replace(/"/g, '""') + '"';
+}).join(';')).join('\r\n') + '\r\n';

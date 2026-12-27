@@ -53,6 +53,7 @@ export async function restoreBackup(db: Db, file: Buffer): Promise<{ created_at:
     rows.push(l.slice(i + 1));
   }
   await db.tx(async (q) => {
+    await q.query(`set local nova.restore = 'on'`);
     for (const t of TABLES) if ((await q.query(`select 1 from ${t} limit 1`)).rowCount) throw new Error(`База не пустая (таблица ${t}). Восстановление возможно только в новую базу`);
     for (const t of TABLES) {
       const rows = data.get(t)!, saved: string[] = meta.columns[t] ?? [];

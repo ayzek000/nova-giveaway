@@ -70,6 +70,14 @@ export const CLIENT_JS = String.raw`
       setTimeout(() => { b.textContent = 'Скопировать'; }, 2500);
     });
   });
+  // «отметить всех» на странице участников
+  $$('[data-all]').forEach((a) => {
+    const boxes = $$('input[name=users]'), n = document.querySelector('[data-picked]');
+    const sync = () => { const k = boxes.filter((x) => x.checked).length; n.textContent = 'Отмечено: ' + k; a.checked = k > 0 && k === boxes.length; a.indeterminate = k > 0 && k < boxes.length; };
+    a.hidden = false;
+    a.addEventListener('change', () => { boxes.forEach((x) => { x.checked = a.checked; }); sync(); });
+    boxes.forEach((x) => x.addEventListener('change', sync)); sync();
+  });
   // срок нужен только для временного ограничения
   $$('select[name=moderation]').forEach((s) => {
     const until = s.form.elements.until.closest('label');
