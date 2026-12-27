@@ -61,6 +61,15 @@ export const CLIENT_JS = String.raw`
       t.setRangeText(open + sel + close, from, to, 'end'); t.focus();
     });
   });
+  $$('[data-copy]').forEach((b) => {
+    if (!navigator.clipboard) return;
+    b.hidden = false;
+    b.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(b.dataset.copy); b.textContent = 'Скопировано'; }
+      catch { b.textContent = 'Не вышло, выделите ссылку'; }
+      setTimeout(() => { b.textContent = 'Скопировать'; }, 2500);
+    });
+  });
   // срок нужен только для временного ограничения
   $$('select[name=moderation]').forEach((s) => {
     const until = s.form.elements.until.closest('label');

@@ -7,7 +7,7 @@ const FORMAT = 'nova-backup-1';
  * и очередь отправки: после восстановления старые сообщения не должны уйти второй раз.
  */
 const TABLES = ['users', 'admins', 'giveaways', 'giveaway_channels', 'prizes', 'participants', 'referral_links', 'referrals', 'tickets', 'subscriptions',
-  'draws', 'draw_entries', 'winners', 'winner_replacements', 'prize_claims', 'audit_log', 'suspicious_events', 'broadcasts', 'settings'];
+  'ad_links', 'draws', 'draw_entries', 'winners', 'winner_replacements', 'prize_claims', 'audit_log', 'suspicious_events', 'broadcasts', 'settings'];
 export const NOT_COPIED = ['admin_login_tokens', 'admin_sessions', 'jobs', 'processed_updates', 'app_migrations'];
 const BATCH = 2000;
 

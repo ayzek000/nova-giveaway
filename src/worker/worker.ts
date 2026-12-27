@@ -2,22 +2,25 @@ import { GrammyError, InputFile, type Api } from 'grammy';
 import type { Logger } from 'pino';
 import type { Config } from '../config.js';
 import type { Db } from '../db.js';
-import { notification } from '../bot/texts.js';
+import { contactUrl, notification } from '../bot/texts.js';
 import { createBackup } from '../domain/backup.js';
 import { drawStep, failDraw } from '../domain/draw.js';
-import { giveawayAction, getGiveaway } from '../domain/giveaways.js';
+import { giveawayAction, getGiveaway, isAccepting } from '../domain/giveaways.js';
 import { claimJobs, enqueue, enqueueBackup, finishJob, requeueStuck, retryJob, type Job } from '../domain/jobs.js';
-import { getParticipant } from '../domain/participants.js';
-import { expireClaims } from '../domain/prizes.js';
+import { getParticipant, nudgePending } from '../domain/participants.js';
+import { expireClaims, remindClaims } from '../domain/prizes.js';
 import { alertChannelProblem, ChannelConfigError, getChannels, refreshSubscription } from '../domain/subscriptions.js';
 import { getContact, getSettings } from '../domain/settings.js';
 import { scanFraud } from '../domain/antifraud.js';
-import type { Channel } from '../domain/types.js';
+import type { Channel, Giveaway } from '../domain/types.js';
 import { displayName, esc, localTime, mapLimit, Pacer, sleep } from '../util.js';
 
 const MAX_ATTEMPTS = 6;
 /** Копия делается раз в сутки после этого часа по местному времени. */
 const BACKUP_HOUR = 4;
+/** Напоминание о подписке не срочное: ночью не беспокоим. Часы по местному времени. */
+const DAY = { from: 10, to: 22 };
+type Button = { text: string; callback_data: string } | { text: string; url: string };
 /** Лимит Telegram на файл от бота 50 МБ. */
 const MAX_FILE = 49 * 1024 * 1024;
 /** Уведомления о приглашениях приходят пачками; в один чат Telegram пускает ~1 сообщение в секунду. */
@@ -99,11 +102,11 @@ export class Worker {
     }
   }
 
-  private async send(userId: number, html: string, button?: { text: string; callback_data: string }) {
+  private async send(userId: number, html: string, buttons: Button[] = []) {
     await this.messages.wait();
     await this.api.sendMessage(userId, html, {
       parse_mode: 'HTML', link_preview_options: { is_disabled: true },
-      ...(button ? { reply_markup: { inline_keyboard: [[button]] } } : {}),
+      ...(buttons.length ? { reply_markup: { inline_keyboard: buttons.map((b) => [b]) } } : {}),
     });
   }
 
@@ -131,22 +134,45 @@ export class Worker {
           const same = await this.db.rows(`update jobs set status = 'done', finished_at = now(), last_error = 'объединено' where status = 'queued' and kind = 'notify'
             and payload->>'type' = $1 and payload->>'user_id' = $2 and payload->>'giveaway_id' = $3 returning payload`, [d.type, String(d.user_id), String(g.id)]);
           data.count = 1 + same.length;
-          data.amount = same.reduce((n, r) => n + (r.payload.amount ?? 0), d.amount ?? 0);
+          for (const k of ['amount', 'bonus']) data[k] = same.reduce((n, r) => n + (r.payload[k] ?? 0), d[k] ?? 0);
         }
-        if (d.type === 'winner') {
+        if (d.type === 'nudge') return this.nudge(g, d.user_id, p?.status);
+        const winner = d.type === 'winner' || d.type === 'winner_reminder';
+        if (winner) {
           data.prizes = await this.db.rows(`select w.place, p.title, c.deadline_at from current_winners w join prizes p on p.id = w.prize_id
-            left join prize_claims c on c.draw_id = w.draw_id and c.place = w.place and c.user_id = w.user_id where w.draw_id = $1 and w.user_id = $2 order by w.place`, [d.draw_id, d.user_id]);
-          if (!data.prizes.length) return; // приз успели передать другому
+            left join prize_claims c on c.draw_id = w.draw_id and c.place = w.place and c.user_id = w.user_id where w.draw_id = $1 and w.user_id = $2
+              and (not $3 or (c.responded_at is null and c.delivered_at is null and c.deadline_at > now())) order by w.place`, [d.draw_id, d.user_id, d.type === 'winner_reminder']);
+          if (!data.prizes.length) return; // приз успели передать другому или победитель уже ответил
           data.deadline = data.prizes.map((x: any) => x.deadline_at).filter(Boolean).sort((a: Date, b: Date) => +a - +b)[0];
         }
-        if (d.type === 'winner' || d.type === 'results') data.contact = await getContact(this.db);
+        if (winner || d.type === 'results') data.contact = await getContact(this.db);
         if (d.type === 'reminder' && p?.status !== 'active') return;
         return this.send(d.user_id, notification(d.type, g, data, this.cfg.TIMEZONE),
-          d.type === 'winner' ? { text: '✅ Я на связи', callback_data: 'w:' + g.id }
-            : d.type === 'unsubscribed' ? { text: 'Проверить подписку', callback_data: 'c:' + g.id } : { text: 'Открыть меню', callback_data: 'm:' + g.id });
+          winner ? [{ text: '✅ Я на связи', callback_data: 'w:' + g.id }, ...(data.contact ? [{ text: '✉️ Написать администратору', url: contactUrl(data.contact, g) }] : [])]
+            : [d.type === 'unsubscribed' ? { text: 'Проверить подписку', callback_data: 'c:' + g.id } : { text: 'Открыть меню', callback_data: 'm:' + g.id }]);
       }
       default: throw new Error('неизвестный тип задачи: ' + job.kind);
     }
+  }
+
+  /** Напоминание подписаться. Сначала проверяем: вдруг человек уже подписан, а событие потерялось. */
+  private async nudge(g: Giveaway, userId: number, status?: string) {
+    if (status !== 'pending' || !isAccepting(g)) return;
+    const channels = await getChannels(this.db, g.id);
+    await this.checks.wait();
+    try {
+      const { member, result } = await refreshSubscription(this.db, this.api, g.id, userId, channels);
+      if (member) {
+        if (result?.first) await enqueue(this.db, 'notify', { type: 'confirmed', user_id: userId, giveaway_id: g.id }, { dedupe: `confirmed:${g.id}:${userId}`, priority: 5 });
+        return;
+      }
+    } catch (e) {
+      if (!(e instanceof ChannelConfigError)) throw e;
+      return void await alertChannelProblem(this.db, e.message);
+    }
+    await this.send(userId, notification('nudge', g, { channels }, this.cfg.TIMEZONE), [
+      ...channels.map((c) => ({ text: channels.length > 1 ? `Подписаться: ${c.title}` : 'Подписаться на канал', url: c.url })),
+      { text: 'Проверить подписку', callback_data: 'c:' + g.id }]);
   }
 
   /** Резервная копия уходит владельцу файлом в личный чат. */
@@ -184,11 +210,11 @@ export class Worker {
   }
 
   /** Смена статусов по расписанию и напоминания. */
-  async schedule() {
+  async schedule(now = localTime(this.cfg.TIMEZONE)) {
     await requeueStuck(this.db);
     await expireClaims(this.db);
-    const now = localTime(this.cfg.TIMEZONE);
-    if (Number(now.slice(11, 13)) >= BACKUP_HOUR) await enqueueBackup(this.db, now.slice(0, 10));
+    const hour = Number(now.slice(11, 13));
+    if (hour >= BACKUP_HOUR) await enqueueBackup(this.db, now.slice(0, 10));
     for (const g of await this.db.rows(`update giveaways set status = 'active', updated_at = now() where status = 'scheduled' and starts_at <= now() and deleted_at is null returning id`))
       await this.db.query(`insert into audit_log (action, target) values ('giveaway.auto_start', $1)`, ['giveaway:' + g.id]);
     for (const g of await this.db.rows(`select id from giveaways where status = 'active' and ends_at <= now() and deleted_at is null`)) {
@@ -198,7 +224,9 @@ export class Worker {
     for (const r of await this.db.rows(`select user_id, giveaway_id from participants where moderation = 'restricted' and restricted_until <= now()`))
       await this.db.query(`select moderate_participant($1,$2,'none','Срок ограничения истёк',null,null)`, [r.giveaway_id, r.user_id]);
 
-    const { reminder_hours } = await getSettings(this.db);
+    const { reminder_hours, nudge_hours, claim_reminder_hours } = await getSettings(this.db);
+    await remindClaims(this.db, claim_reminder_hours);
+    if (nudge_hours > 0 && hour >= DAY.from && hour < DAY.to) await nudgePending(this.db, nudge_hours);
     if (reminder_hours > 0) await this.db.tx(async (q) => {
       // короткий розыгрыш не напоминает о себе сразу после старта
       const due = (await q.query(`update giveaways set reminder_sent_at = now() where status = 'active' and not is_paused and reminder_sent_at is null

@@ -4,7 +4,7 @@ export interface Giveaway {
   assignment?: Assignment | null;
   id: number; title: string; description: string; rules: string; banner: string | null;
   starts_at: Date; ends_at: Date; status: GiveawayStatus; is_paused: boolean;
-  base_tickets: number; tickets_per_referral: number; one_prize_per_user: boolean; referral_new_users_only: boolean;
+  base_tickets: number; tickets_per_referral: number; bonus_every: number; bonus_tickets: number; one_prize_per_user: boolean; referral_new_users_only: boolean;
   reminder_sent_at: Date | null; finished_at: Date | null; results_published_at: Date | null;
   announced_at: Date | null; announce_count: number; claim_hours: number;
   created_at: Date;

@@ -5,6 +5,7 @@ import type { Logger } from 'pino';
 import type { Config } from '../config.js';
 import type { Db } from '../db.js';
 import { createLoginToken, getAdmin } from '../domain/admins.js';
+import { findAd } from '../domain/ads.js';
 import { currentWinners } from '../domain/draw.js';
 import { activeGiveaways, getGiveaway, getPrizes, isAccepting } from '../domain/giveaways.js';
 import { enqueue } from '../domain/jobs.js';
@@ -102,9 +103,12 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
     const u = ctx.from!;
     // кнопка «Участвовать» из анонса ведёт в конкретный розыгрыш; черновики по номеру не раскрываем
     const asked = payload.match(/^g_(\d{1,15})$/)?.[1];
-    const target = asked ? await getGiveaway(db, Number(asked)) : undefined;
+    // рекламная ссылка: тот же вход, но источник запоминается отдельно
+    const adCode = payload.match(/^a_([A-Za-z0-9]{10})$/)?.[1];
+    const ad = adCode ? await findAd(db, adCode) : undefined;
+    const target = asked || ad ? await getGiveaway(db, ad ? ad.giveaway_id : Number(asked)) : undefined;
     const aimed = target && !['draft', 'scheduled'].includes(target.status) ? target.id : null;
-    const source = aimed ? 'src:announce' : payload.startsWith('src_') ? 'src:' + payload.slice(4, 44) : null;
+    const source = aimed ? (ad ? 'ad:' + ad.id : 'src:announce') : payload.startsWith('src_') ? 'src:' + payload.slice(4, 44) : null;
     const code = !source && /^[A-Za-z0-9]{10}$/.test(payload) ? payload : null;
     const active = await activeGiveaways(db);
     const only = active.length === 1 ? active[0]!.id : null;
@@ -170,7 +174,9 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
 
     if (kind === 'w') {
       const prizes = await respond(db, gid, uid);
-      return render(ctx, prizes ? T.respondedText(g, prizes, await getContact(db)) : 'Этот приз уже не закреплён за вами. Если это ошибка, напишите организатору.', noticeKb());
+      const contact = await getContact(db), kb = new InlineKeyboard();
+      if (contact) kb.url('✉️ Написать администратору', T.contactUrl(contact, g)).row();
+      return render(ctx, prizes ? T.respondedText(g, prizes, contact) : 'Этот приз уже не закреплён за вами. Если это ошибка, напишите организатору.', kb.text('Все розыгрыши', 'p'));
     }
     if (kind === 'u') return render(ctx, T.rulesText(g), backKb(gid));
     let p = await getParticipant(db, gid, uid);
@@ -199,9 +205,9 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
         await db.rows(`select r.status, u.username, u.first_name, u.last_name from referrals r join users u on u.id = r.invitee_id
           where r.giveaway_id = $1 and r.inviter_id = $2 order by r.id desc limit 10`, [gid, uid])), backKb(gid));
       case 't': {
-        const s = (await db.one(`select coalesce(sum(amount) filter (where kind = 'base'),0) b, coalesce(sum(amount) filter (where kind = 'referral'),0) r
+        const s = (await db.one(`select coalesce(sum(amount) filter (where kind = 'base'),0) b, coalesce(sum(amount) filter (where kind = 'referral'),0) r, coalesce(sum(amount) filter (where kind = 'bonus'),0) x
           from tickets where giveaway_id = $1 and user_id = $2 and active`, [gid, uid]))!;
-        return render(ctx, T.ticketsText(g, p, s.b, s.r), backKb(gid));
+        return render(ctx, T.ticketsText(g, p, s.b, s.r, s.x), backKb(gid));
       }
       case 's': return render(ctx, T.statsText(p, await referralStats(db, gid, uid), link, tz), backKb(gid));
     }

@@ -115,3 +115,15 @@ export async function expireClaims(db: Db) {
       await enqueue(q, 'admin_alert', { type: 'draw_expired', giveaway_id: id, places: rows.filter((r) => r.giveaway_id === id).map((r) => r.place).sort((a, b) => a - b) }, { priority: 1 });
   });
 }
+
+/** Напоминает неответившим незадолго до конца срока. При коротком сроке: в его середине. */
+export async function remindClaims(db: Db, hours: number) {
+  if (hours <= 0) return;
+  await db.query(`with due as (update prize_claims c set reminded_at = now() from current_winners w
+      where c.draw_id = w.draw_id and c.place = w.place and c.user_id = w.user_id
+        and c.responded_at is null and c.delivered_at is null and c.expired_at is null and c.reminded_at is null
+        and c.deadline_at > now() and now() >= c.deadline_at - least(make_interval(hours => $1), (c.deadline_at - c.created_at) / 2)
+      returning w.giveaway_id, w.draw_id, w.user_id)
+    insert into jobs (kind, payload, priority) select distinct 'notify',
+      jsonb_build_object('type','winner_reminder','user_id',user_id,'giveaway_id',giveaway_id,'draw_id',draw_id), 5 from due`, [hours]);
+}

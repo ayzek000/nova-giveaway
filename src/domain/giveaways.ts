@@ -22,7 +22,10 @@ export interface GiveawayInput {
   /** Локальное время в часовом поясе TIMEZONE, формат YYYY-MM-DDTHH:MM */
   starts_at: string; ends_at: string;
   channels: string[]; prizes: { title: string; description: string }[];
-  base_tickets: number; tickets_per_referral: number; one_prize_per_user: boolean; referral_new_users_only: boolean;
+  base_tickets: number; tickets_per_referral: number;
+  /** За каждые bonus_every друзей ещё bonus_tickets билетов; 0 и 0 = без бонуса */
+  bonus_every: number; bonus_tickets: number;
+  one_prize_per_user: boolean; referral_new_users_only: boolean;
   /** Сколько часов победитель может отвечать; 0 = без срока */
   claim_hours: number;
 }
@@ -57,6 +60,9 @@ function validate(i: GiveawayInput) {
   for (const d of [i.starts_at, i.ends_at]) if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(d)) throw new UserError('Укажите даты начала и окончания');
   if (i.ends_at <= i.starts_at) throw new UserError('Дата окончания должна быть позже даты начала');
   for (const n of [i.base_tickets, i.tickets_per_referral]) if (!Number.isInteger(n) || n < 0 || n > 1000) throw new UserError('Количество билетов: целое число от 0 до 1000');
+  for (const n of [i.bonus_every, i.bonus_tickets]) if (!Number.isInteger(n) || n < 0 || n > 1000) throw new UserError('Бонус: целые числа от 0 до 1000');
+  if (!i.bonus_every !== !i.bonus_tickets) throw new UserError('Бонус: заполните оба поля, число друзей и число билетов, либо поставьте в обоих 0');
+  if (i.bonus_every === 1) throw new UserError('Бонус начинается с 2 друзей. Чтобы давать больше за каждого, увеличьте «Билетов за каждого друга»');
   if (!Number.isInteger(i.claim_hours) || i.claim_hours < 0 || i.claim_hours > 720) throw new UserError('Срок ответа победителя: от 0 до 720 часов');
 }
 
@@ -78,8 +84,8 @@ export async function saveGiveaway(db: Db, api: Api, botId: number, tz: string, 
       }
       const r = await q.query(`update giveaways set title=$2, description=$3, rules=$4, banner=$5, starts_at=$6::timestamp at time zone $8,
           ends_at=$7::timestamp at time zone $8, base_tickets=$9, tickets_per_referral=$10, one_prize_per_user=$11,
-          referral_new_users_only=$12, claim_hours=$13, reminder_sent_at=null, updated_at=now() where id=$1 and status in ('draft','scheduled')`,
-        [gid, i.title.trim(), i.description, i.rules, i.banner, i.starts_at, i.ends_at, tz, i.base_tickets, i.tickets_per_referral, i.one_prize_per_user, i.referral_new_users_only, i.claim_hours]);
+          referral_new_users_only=$12, claim_hours=$13, bonus_every=$14, bonus_tickets=$15, reminder_sent_at=null, updated_at=now() where id=$1 and status in ('draft','scheduled')`,
+        [gid, i.title.trim(), i.description, i.rules, i.banner, i.starts_at, i.ends_at, tz, i.base_tickets, i.tickets_per_referral, i.one_prize_per_user, i.referral_new_users_only, i.claim_hours, i.bonus_every, i.bonus_tickets]);
       if (!r.rowCount) throw new UserError('Розыгрыш уже запущен. Обновите страницу');
       await q.query('delete from giveaway_channels where giveaway_id = $1', [gid]);
       for (const [n, c] of channels.entries())

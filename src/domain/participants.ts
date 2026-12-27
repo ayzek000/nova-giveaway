@@ -42,3 +42,11 @@ export async function referralStats(db: Db, gid: number, uid: number) {
     from referrals where giveaway_id = $1 and inviter_id = $2`, [gid, uid])) as
     { total: number; confirmed: number; pending: number; revoked: number; rejected: number };
 }
+
+/** Одно напоминание тем, кто открыл бота, но так и не подписался. */
+export const nudgePending = (db: Db, hours: number) =>
+  db.query(`with due as (update participants p set nudged_at = now() from giveaways g, users u
+      where g.id = p.giveaway_id and u.id = p.user_id and is_accepting(g) and not u.bot_blocked
+        and p.status = 'pending' and p.nudged_at is null and p.created_at <= now() - make_interval(hours => $1)
+      returning p.giveaway_id, p.user_id)
+    insert into jobs (kind, payload, priority) select 'notify', jsonb_build_object('type','nudge','user_id',user_id,'giveaway_id',giveaway_id), 50 from due`, [hours]);
