@@ -5,6 +5,7 @@ import { replacementText } from '../bot/texts.js';
 import { hashEntries, pickWinners, type Entry } from './algorithm.js';
 import { audit } from './audit.js';
 import { enqueue } from './jobs.js';
+import { getContact } from './settings.js';
 import { ChannelConfigError, checkMembership, getChannels } from './subscriptions.js';
 import { UserError, type Giveaway } from './types.js';
 
@@ -96,7 +97,7 @@ export async function replaceWinner(db: Db, api: Api, actor: number, giveawayId:
       await enqueue(q, 'notify', { type: 'prize_reassigned', user_id: oldUserId, giveaway_id: giveawayId, prize }, { priority: 5, dedupe: 'reassigned:' + id });
       if (o.announce && channels[0]) {
         const u = (await q.query('select id user_id, username, first_name, last_name from users where id = $1', [pick.user_id])).rows[0];
-        await enqueue(q, 'send', { user_id: channels[0].chat_id, html: replacementText(g, { ...u, place, prize }) }, { priority: 5, dedupe: 'replacement:' + id });
+        await enqueue(q, 'send', { user_id: channels[0].chat_id, html: replacementText(g, { ...u, place, prize }, await getContact(q)) }, { priority: 5, dedupe: 'replacement:' + id });
       }
     });
     return pick.user_id;

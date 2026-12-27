@@ -1,4 +1,5 @@
 import type { Db, Q } from '../db.js';
+import { UserError } from './types.js';
 
 export const SETTINGS = {
   reminder_hours: { def: 24, label: 'Напоминание об окончании, часов', help: 'За сколько часов до конца розыгрыша бот один раз напомнит участникам, сколько у них билетов и что можно позвать ещё друзей. 0 отключает напоминание.' },
@@ -23,3 +24,16 @@ export async function saveSettings(q: Q, s: Settings) {
       on conflict (key) do update set value = excluded.value, updated_at = now()`, [k, JSON.stringify(v)]);
   }
 }
+
+/** Ник настоящего администратора для сообщений об итогах, без @. null: не указан. */
+export const getContact = async (db: Q): Promise<string | null> =>
+  (await db.query(`select value from settings where key = 'contact'`)).rows[0]?.value || null;
+
+/** Принимает @ник, ник или ссылку t.me. Пустая строка убирает предупреждение. */
+export function parseContact(raw: string): string {
+  const s = raw.trim().replace(/^(?:https?:\/\/)?t\.me\//i, '').replace(/^@/, '').replace(/\/$/, '');
+  if (s && !/^[A-Za-z]\w{3,31}$/.test(s)) throw new UserError('Ник администратора: укажите username вида @novadonat_admin (латинские буквы, цифры и _)');
+  return s;
+}
+export const saveContact = (q: Q, contact: string) => q.query(`insert into settings (key, value) values ('contact', $1::jsonb)
+  on conflict (key) do update set value = excluded.value, updated_at = now()`, [JSON.stringify(contact)]);

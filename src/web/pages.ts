@@ -8,7 +8,7 @@ import { enqueueBackup } from '../domain/jobs.js';
 import { replaceWinner, setDelivered } from '../domain/prizes.js';
 import { announceText, resultsText } from '../bot/texts.js';
 import { getRank, leaderboard, referralStats } from '../domain/participants.js';
-import { getSettings, saveSettings, SETTINGS, type Settings } from '../domain/settings.js';
+import { getContact, getSettings, parseContact, saveContact, saveSettings, SETTINGS, type Settings } from '../domain/settings.js';
 import { getChannels } from '../domain/subscriptions.js';
 import { can, PERMISSIONS, UserError, type Giveaway } from '../domain/types.js';
 import { displayName, fmtDate } from '../util.js';
@@ -159,6 +159,7 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
     const s = (await db.one(`select count(*) total, count(*) filter (where status='active') active, count(*) filter (where status='pending') pending,
       count(*) filter (where status='inactive') inactive, count(*) filter (where status in ('restricted','disqualified')) moderated,
       coalesce(sum(tickets) filter (where status='active'),0) tickets, (select count(*) from referrals where giveaway_id=$1 and status='confirmed') refs from participants where giveaway_id=$1`, [id]))!;
+    const contact = await getContact(db);
     const running = draws.find((d) => d.status === 'verifying');
     const checked = running ? (await db.one(`select count(*) n from participants where giveaway_id=$1 and status='active' and checked_at >= $2`, [id, running.started_at]))!.n : 0;
     const act = (action: string, label: string, cls = '') => html`<form method="post" action="/giveaways/${id}/action">${csrf(req)}<input type="hidden" name="action" value="${action}"><button class="${cls}">${label}</button></form>`;
@@ -220,7 +221,7 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
           ${prizes.length > winners.length ? html`<p class="mut">Участников меньше, чем призов: ${prizes.length - winners.length} мест не разыграно.</p>` : ''}<br>` : ''}
         ${dr && !running && !completed ? html`<p class="mut">Сначала бот перепроверит подписку каждого участника и исключит недействительные билеты, затем учтёт назначение организатора, если оно есть, и разыграет свободные места по билетам. Результат сначала увидите только вы: участникам он уйдёт, когда вы нажмёте «Отправить участникам».</p><form method="post" action="/giveaways/${id}/draw">${csrf(req)}<label class="chk"><input type="checkbox" name="confirm" value="yes" required><span>Приём участников окончен, модерация завершена</span></label><button>Выбрать победителей</button></form>` : ''}
         ${dr && completed && !running ? html`${g.results_published_at ? html`<p class="mut">Итоги опубликованы ${date(g.results_published_at)}.</p>` : html`<h2>Предпросмотр итогов</h2><p class="mut">Результат пока видят только администраторы. Так будет выглядеть пост в «${channels[0]?.title ?? ''}»:</p>
-          <div class="post">${new Raw(resultsText(g, winners))}</div>
+          <div class="post">${new Raw(resultsText(g, winners, contact))}</div>${contact ? '' : html`<p class="mut">⚠️ Ник администратора не указан, поэтому предупреждения о мошенниках в сообщениях не будет. ${req.admin.role === 'owner' ? html`<a href="/settings">Указать в настройках</a>` : 'Его может указать владелец в настройках.'}</p>`}
           <p class="mut">После отправки пост выйдет в канале, победители получат личное сообщение с кнопкой «Я на связи», а остальные участники — сообщение, что итоги подведены. Отозвать отправку нельзя.</p>
           <div class="row"><form method="post" action="/giveaways/${id}/publish">${csrf(req)}<button>Отправить участникам</button></form><form method="post" action="/giveaways/${id}/publish">${csrf(req)}<input type="hidden" name="sample" value="1"><button class="sec">Прислать мне образец</button></form></div>`}
           <details><summary>Выбрать всех победителей заново</summary><form method="post" action="/giveaways/${id}/draw">${csrf(req)}<p>Изменятся сразу все победители. Если проблема с одним, нажмите «Заменить» в его строке. Прежний результат останется в истории, причина попадёт в журнал.${g.results_published_at ? ' Итоги уже опубликованы: новый результат потребует новой публикации.' : ''}</p>
@@ -469,9 +470,10 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
   app.get('/settings', async (req, reply) => {
     need(req, 'owner');
     const s = await getSettings(db);
+    const contact = await getContact(db);
     const copies = await db.rows(`select j.status, j.created_at, j.finished_at, j.last_error, coalesce(a.name, j.payload->>'user_id') name from jobs j left join admins a on a.user_id = (j.payload->>'user_id')::bigint where j.kind = 'backup' order by j.id desc limit 7`);
     const field = (k: keyof Settings) => html`<label>${SETTINGS[k].label}<small>${SETTINGS[k].help} По умолчанию: ${SETTINGS[k].def}.</small><input type="number" name="${k}" min="${k === 'reminder_hours' ? 0 : 1}" required value="${s[k]}"></label>`;
-    return view(req, reply, 'Настройки', html`<div class="top"><div><h1>Настройки</h1><span class="mut">Действуют на все розыгрыши и применяются в течение пары минут. Если не уверены, оставьте значения по умолчанию. Пороги антифрода только отмечают участника для проверки и никого не блокируют.</span></div></div><form class="card" method="post" action="/settings">${csrf(req)}${field('reminder_hours')}${field('recheck_minutes')}<details><summary>Пороги антифрода. Обычно менять не нужно</summary><br>${(['burst_count', 'mass_count', 'churn_percent', 'no_username_percent'] as const).map(field)}</details><br><button>Сохранить</button></form>
+    return view(req, reply, 'Настройки', html`<div class="top"><div><h1>Настройки</h1><span class="mut">Действуют на все розыгрыши и применяются в течение пары минут. Если не уверены, оставьте значения по умолчанию. Пороги антифрода только отмечают участника для проверки и никого не блокируют.</span></div></div><form class="card" method="post" action="/settings">${csrf(req)}<label>Ник администратора<small>Бот добавит его к итогам в канале и к личным сообщениям победителям и участникам: «Не ведитесь на мошенников! Оригинальный аккаунт администратора: @ник». Проверьте написание${contact ? html`: <a href="https://t.me/${contact}" target="_blank" rel="noreferrer">открыть @${contact}</a>` : ''}. Если оставить пустым, предупреждения не будет.</small><input name="contact" maxlength="60" value="${contact ? '@' + contact : ''}" placeholder="@novadonat_admin" autocomplete="off"></label>${field('reminder_hours')}${field('recheck_minutes')}<details><summary>Пороги антифрода. Обычно менять не нужно</summary><br>${(['burst_count', 'mass_count', 'churn_percent', 'no_username_percent'] as const).map(field)}</details><br><button>Сохранить</button></form>
       <div class="card"><h2>Резервные копии</h2><p class="mut">Каждую ночь после 4:00 бот присылает владельцам файл со всеми данными в личный чат. Храните несколько последних: если с базой что-то случится, розыгрыши и билеты можно будет восстановить. Внутри данные участников, никому файл не пересылайте.</p>
       ${copies.length ? html`<div class="scroll"><table><tr><th>Дата</th><th>Кому</th><th>Состояние</th></tr>${copies.map((c) => html`<tr><td>${date(c.finished_at ?? c.created_at)}</td><td>${c.name}</td><td>${badge(c.status === 'done' ? ['Отправлена', 'ok'] : c.status === 'failed' ? ['Не отправлена', 'bad'] : ['Готовится', 'warn'])}${c.status !== 'done' && c.last_error ? html` <span class="mut">${c.last_error}</span>` : ''}</td></tr>`)}</table></div><br>` : html`<p>Копий ещё не было.</p>`}
       <form method="post" action="/settings/backup">${csrf(req)}<button class="sec">Прислать копию сейчас</button></form></div>`);
@@ -484,13 +486,13 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
   });
   app.post('/settings', async (req, reply) => {
     need(req, 'owner');
-    const b = body(req), before = await getSettings(db), s = {} as Settings;
+    const b = body(req), before = { ...await getSettings(db), contact: await getContact(db) }, s = {} as Settings, contact = parseContact(one(b.contact));
     for (const k of Object.keys(SETTINGS) as (keyof Settings)[]) {
       const v = Number(one(b[k]));
       if (one(b[k]) === '' || !Number.isInteger(v) || v < (k === 'reminder_hours' ? 0 : 1) || v > 1_000_000) throw new UserError('Значения должны быть целыми числами больше нуля');
       s[k] = v;
     }
-    await db.tx(async (q) => { await saveSettings(q, s); await audit(q, req.admin.user_id, 'settings.save', null, { before, after: s }); });
+    await db.tx(async (q) => { await saveSettings(q, s); await saveContact(q, contact); await audit(q, req.admin.user_id, 'settings.save', null, { before, after: { ...s, contact } }); });
     return done(reply, '/settings', 'Настройки сохранены');
   });
 }

@@ -10,7 +10,7 @@ import { claimJobs, enqueue, enqueueBackup, finishJob, requeueStuck, retryJob, t
 import { getParticipant } from '../domain/participants.js';
 import { expireClaims } from '../domain/prizes.js';
 import { alertChannelProblem, ChannelConfigError, getChannels, refreshSubscription } from '../domain/subscriptions.js';
-import { getSettings } from '../domain/settings.js';
+import { getContact, getSettings } from '../domain/settings.js';
 import { scanFraud } from '../domain/antifraud.js';
 import type { Channel } from '../domain/types.js';
 import { displayName, esc, localTime, mapLimit, Pacer, sleep } from '../util.js';
@@ -139,6 +139,7 @@ export class Worker {
           if (!data.prizes.length) return; // приз успели передать другому
           data.deadline = data.prizes.map((x: any) => x.deadline_at).filter(Boolean).sort((a: Date, b: Date) => +a - +b)[0];
         }
+        if (d.type === 'winner' || d.type === 'results') data.contact = await getContact(this.db);
         if (d.type === 'reminder' && p?.status !== 'active') return;
         return this.send(d.user_id, notification(d.type, g, data, this.cfg.TIMEZONE),
           d.type === 'winner' ? { text: '✅ Я на связи', callback_data: 'w:' + g.id }

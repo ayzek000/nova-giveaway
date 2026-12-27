@@ -4,6 +4,7 @@ import { announceText, participateUrl, splitHtml, resultsText } from '../bot/tex
 import { audit } from './audit.js';
 import { currentWinners } from './draw.js';
 import { openClaims } from './prizes.js';
+import { getContact } from './settings.js';
 import { isMember } from './subscriptions.js';
 import { UserError, type Channel, type Giveaway, type Prize } from './types.js';
 
@@ -164,7 +165,7 @@ export async function sampleAnnounce(db: Db, api: Api, bot: string, tz: string, 
 export async function sampleResults(db: Db, api: Api, id: number, to: number) {
   const g = await getGiveaway(db, id), winners = await currentWinners(db, id);
   if (!g || !winners.length) throw new UserError('Победители ещё не выбраны');
-  for (const p of splitHtml(resultsText(g, winners))) await api.sendMessage(to, p, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
+  for (const p of splitHtml(resultsText(g, winners, await getContact(db)))) await api.sendMessage(to, p, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
 }
 
 /** seen: сколько анонсов уже было на экране администратора. Двойное нажатие не создаст два поста. */
@@ -193,7 +194,7 @@ export async function publishResults(db: Db, api: Api, actor: number, id: number
   // захват до отправки: двойное нажатие не создаст два поста
   const claimed = await db.query('update giveaways set results_published_at = now() where id = $1 and results_published_at is null', [id]);
   if (!claimed.rowCount) throw new UserError('Итоги уже опубликованы');
-  const parts = splitHtml(resultsText(g, winners));
+  const parts = splitHtml(resultsText(g, winners, await getContact(db)));
   try {
     await api.sendMessage(channel!.chat_id, parts[0]!, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
   } catch (e) {

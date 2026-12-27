@@ -7,6 +7,7 @@ import { createBackup, NOT_COPIED, restoreBackup } from '../src/domain/backup.js
 import { assignPrize, currentWinners, drawProtocol, startDraw } from '../src/domain/draw.js';
 import { getGiveaway, getPrizes, giveawayAction, publishAnnounce, publishResults } from '../src/domain/giveaways.js';
 import { replaceWinner, setDelivered } from '../src/domain/prizes.js';
+import { saveContact } from '../src/domain/settings.js';
 import { getChannels } from '../src/domain/subscriptions.js';
 import { migrate } from '../src/migrate.js';
 import { CHANNEL, cfg, OWNER, setup, type H } from './helpers.js';
@@ -132,13 +133,17 @@ test('две замены одновременно не дают двух поб
 test('замена до публикации никого не уведомляет, в итогах уже новый победитель', async () => {
   const g = await finished(8, {}, false);
   const [a] = await currentWinners(h.db, g);
+  await saveContact(h.db, 'nova_admin');
   const n = h.tg.sent.length, uid = await replace(g, 1, a.user_id);
   await h.worker.drain();
   expect(h.tg.sent).toHaveLength(n);
   await publishResults(h.db, h.bot.api, OWNER, g); await h.worker.drain();
   expect(h.tg.last(CHANNEL).text).toContain('@user' + uid);
   expect(h.tg.last(uid).text).toContain('вы выиграли');
-  expect(h.tg.last(a.user_id).text).toContain('Подведены итоги');
+  expect(h.tg.last(a.user_id).text).toMatch(/Подведены итоги[\s\S]*@nova_admin/);
+  const [, c] = await currentWinners(h.db, g);
+  await replace(g, 2, c.user_id); await h.worker.drain();
+  expect(h.tg.last(CHANNEL).text).toMatch(/новый победитель[\s\S]*@nova_admin/);
 });
 
 test('приз выдан: заменить и перевыбрать нельзя, пока отметка стоит', async () => {
@@ -155,6 +160,7 @@ test('приз выдан: заменить и перевыбрать нельз
 
 test('без срока ответа и с несколькими призами одному человеку', async () => {
   const g = await finished(1, { claim_hours: 0, one_prize_per_user: false });
+  expect(h.tg.last(1).text).not.toContain('мошенников'); // ник не указан
   expect(h.tg.last(1).text).toMatch(/1 место[\s\S]*2 место/);
   expect(h.tg.last(1).text).not.toContain('кнопку ниже до');
   await h.press(1, 'w:' + g);

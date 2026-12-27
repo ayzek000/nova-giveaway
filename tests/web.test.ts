@@ -83,7 +83,18 @@ test('полный цикл розыгрыша через панель', async (
   await h.worker.drain();
   expect(h.tg.last(OWNER).text).toContain('Итоги розыгрыша');
   expect([h.tg.to(-1001234567890).length, h.tg.to(1).length + h.tg.to(2).length]).toEqual([n, users]); // участники ничего не узнали
+  expect(await page()).toContain('Ник администратора не указан');
+  const st = { reminder_hours: '24', recheck_minutes: '360', burst_count: '20', mass_count: '300', churn_percent: '40', no_username_percent: '85' };
+  await s.post('/settings', { ...st, contact: '@нова <b>' });
+  expect((await h.db.rows(`select 1 from settings`))).toHaveLength(0);
+  await s.post('/settings', { ...st, contact: 'https://t.me/nova_admin' });
+  expect(await page()).toContain('Оригинальный аккаунт администратора: @nova_admin');
+  await h.join(3, id); // опоздавший не участвует и сообщений об итогах не получает
   await s.post(url + '/publish');
+  await h.worker.drain();
+  for (const to of [-1001234567890, 1, 2]) expect(h.tg.last(to).text, String(to)).toMatch(/Не ведитесь на мошенников[\s\S]*@nova_admin/);
+  await h.press(1, 'w:' + id);
+  expect(h.tg.last(1).text).toMatch(/ответ получен[\s\S]*@nova_admin/);
   expect(await page()).toContain('Итоги опубликованы');
   const w1 = (await h.db.one('select user_id from current_winners where place = 1'))!.user_id;
   await s.post(url + '/winner/delivered', { place: '1', user_id: String(w1), value: '1' });

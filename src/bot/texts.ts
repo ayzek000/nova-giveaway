@@ -57,7 +57,10 @@ export function announceText(g: Giveaway, prizes: Prize[], channels: Channel[], 
   return build(d, shown);
 }
 
-export const replacementText = (g: Giveaway, w: any) => `🔄 <b>Розыгрыш «${esc(g.title)}»: новый победитель</b>\n\n${winnerTag(w)} — ${esc(w.prize)}\n\nВыбран случайно среди билетов этого розыгрыша. Поздравляем!`;
+/** Предупреждение о поддельных администраторах. Без указанного ника не показывается. */
+const scamNote = (contact: string | null) => contact ? `\n\n⚠️ <b>Не ведитесь на мошенников!</b>\nОригинальный аккаунт администратора: @${esc(contact)}` : '';
+
+export const replacementText = (g: Giveaway, w: any, contact: string | null) => `🔄 <b>Розыгрыш «${esc(g.title)}»: новый победитель</b>\n\n${winnerTag(w)} — ${esc(w.prize)}\n\nВыбран случайно среди билетов этого розыгрыша. Поздравляем!${scamNote(contact)}`;
 
 const winnerLine = (w: any) => `${w.place}. ${esc(displayName({ ...w, id: w.user_id }))} — ${esc(w.prize)}`;
 
@@ -118,18 +121,18 @@ export const rulesText = (g: Giveaway) => [
 ].join('\n');
 
 const winnerTag = (w: any) => w.username ? '@' + esc(w.username) : `<a href="tg://user?id=${w.user_id}">${esc(displayName({ ...w, id: w.user_id }))}</a>`;
-export function resultsText(g: Giveaway, winners: any[]) {
+export function resultsText(g: Giveaway, winners: any[], contact: string | null) {
   const d = winners[0];
   return [`🏆 <b>Итоги розыгрыша «${esc(g.title)}»</b>`, '', ...winners.map((w) =>
     `${medal(w.place)} ${winnerTag(w)} — ${esc(w.prize)}${g.assignment?.place === w.place && g.assignment?.user_id === w.user_id ? " (выбор организатора)" : ""}`),
     '', 'Поздравляем победителей!', '', `Участников: ${d.entries_count}, билетов: ${d.total_tickets}`,
-    `Контрольная сумма списка билетов: <code>${d.entries_hash}</code>`].join('\n');
+    `Контрольная сумма списка билетов: <code>${d.entries_hash}</code>`].join('\n') + scamNote(contact);
 }
 
-export const respondedText = (g: Giveaway, prizes: { place: number; title: string }[]) => [
+export const respondedText = (g: Giveaway, prizes: { place: number; title: string }[], contact: string | null) => [
   '✅ <b>Спасибо, ответ получен!</b>', '', `Розыгрыш «${esc(g.title)}»`, ...prizes.map((p) => `${p.place} место: ${esc(p.title)}`), '',
   'Организатор знает, что вы на связи, и напишет вам, чтобы передать приз.',
-].join('\n');
+].join('\n') + scamNote(contact);
 
 export function notification(type: string, g: Giveaway, d: any, tz: string): string {
   const t = `«${esc(g.title)}»`;
@@ -140,9 +143,9 @@ export function notification(type: string, g: Giveaway, d: any, tz: string): str
     case 'referral_revoked': return (d.count > 1 ? `➖ Больше не действует приглашений: ${d.count}. Участники отписались от канала или исключены.` : `➖ Приглашение ${esc(d.invitee)} больше не действует: участник отписался от канала или исключён.`) + `\nВаших билетов: ${d.tickets}`;
     case 'unsubscribed': return `⚠️ Вы отписались от канала, поэтому участие в розыгрыше ${t} приостановлено.\n\nПодпишитесь снова до ${fmtDate(g.ends_at, tz)}, и билеты вернутся.`;
     case 'reminder': return `⏰ Розыгрыш ${t} заканчивается ${fmtDate(g.ends_at, tz)}.\n\nУ вас ${tickets(d.tickets)}. Ещё можно пригласить друзей. Не отписывайтесь от канала до подведения итогов.`;
-    case 'winner': return `🏆 <b>Поздравляем, вы выиграли!</b>\n\nРозыгрыш ${t}\n${d.prizes.map((p: any) => `${p.place} место: ${esc(p.title)}`).join('\n')}\n\n${d.deadline ? `Нажмите кнопку ниже до ${fmtDate(d.deadline, tz)}. Если не ответить, приз может перейти другому участнику. Организатор свяжется с вами и передаст приз.` : 'Нажмите кнопку ниже, чтобы организатор знал, что вы на связи. Он свяжется с вами и передаст приз.'}`;
+    case 'winner': return `🏆 <b>Поздравляем, вы выиграли!</b>\n\nРозыгрыш ${t}\n${d.prizes.map((p: any) => `${p.place} место: ${esc(p.title)}`).join('\n')}\n\n${d.deadline ? `Нажмите кнопку ниже до ${fmtDate(d.deadline, tz)}. Если не ответить, приз может перейти другому участнику. Организатор свяжется с вами и передаст приз.` : 'Нажмите кнопку ниже, чтобы организатор знал, что вы на связи. Он свяжется с вами и передаст приз.'}${scamNote(d.contact)}`;
     case 'prize_reassigned': return `Приз «${esc(d.prize)}» в розыгрыше ${t} передан другому участнику.\n\nЕсли это ошибка, напишите организатору.`;
-    case 'results': return `🏁 Подведены итоги розыгрыша ${t}. Победители объявлены в канале. Спасибо за участие!`;
+    case 'results': return `🏁 Подведены итоги розыгрыша ${t}. Победители объявлены в канале. Спасибо за участие!${scamNote(d.contact)}`;
     case 'disqualified': return `🚫 Вы исключены из розыгрыша ${t}.\nПричина: ${esc(d.reason || 'нарушение правил')}`;
     case 'restricted': return `⏸ Ваше участие в розыгрыше ${t} временно ограничено.\nПричина: ${esc(d.reason || 'проверка')}`;
     case 'restored': return `✅ Ваше участие в розыгрыше ${t} восстановлено.`;

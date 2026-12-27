@@ -8,6 +8,7 @@ import { createLoginToken, getAdmin } from '../domain/admins.js';
 import { currentWinners } from '../domain/draw.js';
 import { activeGiveaways, getGiveaway, getPrizes, isAccepting } from '../domain/giveaways.js';
 import { enqueue } from '../domain/jobs.js';
+import { getContact } from '../domain/settings.js';
 import { respond } from '../domain/prizes.js';
 import { getParticipant, referralStats, register } from '../domain/participants.js';
 import { alertChannelProblem, applySubscription, ChannelConfigError, getChannels, isMember, refreshSubscription, saveSubscription } from '../domain/subscriptions.js';
@@ -169,7 +170,7 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
 
     if (kind === 'w') {
       const prizes = await respond(db, gid, uid);
-      return render(ctx, prizes ? T.respondedText(g, prizes) : 'Этот приз уже не закреплён за вами. Если это ошибка, напишите организатору.', noticeKb());
+      return render(ctx, prizes ? T.respondedText(g, prizes, await getContact(db)) : 'Этот приз уже не закреплён за вами. Если это ошибка, напишите организатору.', noticeKb());
     }
     if (kind === 'u') return render(ctx, T.rulesText(g), backKb(gid));
     let p = await getParticipant(db, gid, uid);
