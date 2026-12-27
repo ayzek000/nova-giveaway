@@ -11,10 +11,11 @@ import { activeGiveaways, getGiveaway, getPrizes, isAccepting } from '../domain/
 import { enqueue } from '../domain/jobs.js';
 import { getContact } from '../domain/settings.js';
 import { respond } from '../domain/prizes.js';
-import { getParticipant, referralStats, register } from '../domain/participants.js';
+import { getParticipant, liftBar, referralStats, register } from '../domain/participants.js';
 import { noteEntry, alertChannelProblem, applySubscription, ChannelConfigError, getChannels, isMember, refreshSubscription, saveSubscription } from '../domain/subscriptions.js';
 import type { Giveaway } from '../domain/types.js';
 import { esc, RateLimiter } from '../util.js';
+import { t } from './templates.js';
 import * as T from './texts.js';
 
 export const ALLOWED_UPDATES = ['message', 'callback_query', 'chat_member', 'my_chat_member'] as const;
@@ -45,24 +46,32 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
   }
 
   const menuKb = (id: number) => new InlineKeyboard()
-    .text('🎁 Текущий розыгрыш', `g:${id}`).row()
-    .text('🔗 Моя реферальная ссылка', `l:${id}`).row()
-    .text('👥 Мои приглашения', `i:${id}`).text('🎟 Мои билеты', `t:${id}`).row()
-    .text('📊 Моя статистика', `s:${id}`).text('📜 Правила', `u:${id}`);
-  const backKb = (id: number) => new InlineKeyboard().text('← Меню', `m:${id}`);
+    .text(t('btn_current'), `g:${id}`).row()
+    .text(t('btn_link'), `l:${id}`).row()
+    .text(t('btn_invites'), `i:${id}`).text(t('btn_tickets'), `t:${id}`).row()
+    .text(t('btn_stats'), `s:${id}`).text(t('btn_rules'), `u:${id}`);
+  const backKb = (id: number) => new InlineKeyboard().text(t('btn_back'), `m:${id}`);
 
   async function askSubscribe(ctx: Context, g: Giveaway, retry = false) {
     const channels = await getChannels(db, g.id);
     const kb = new InlineKeyboard();
-    for (const c of channels) kb.url(channels.length > 1 ? `📢 Подписаться: ${c.title}` : '📢 Подписаться на канал', c.url).row();
-    kb.text('✅ Проверить подписку', `c:${g.id}`).row().text('📜 Правила', `u:${g.id}`);
-    await render(ctx, T.subscribeText(g, channels, retry), kb, retry || ctx.callbackQuery ? null : g.banner);
+    for (const c of channels) kb.url(channels.length > 1 ? t('btn_subscribe_many', { канал: c.title }) : t('btn_subscribe'), c.url).row();
+    kb.text(t('btn_check'), `c:${g.id}`).row().text(t('btn_rules'), `u:${g.id}`);
+    await render(ctx, T.subscribeText(g, channels, tz, retry), kb, retry || ctx.callbackQuery ? null : g.banner);
   }
 
-  const noticeKb = () => new InlineKeyboard().text('Все розыгрыши', 'p');
+  /** По ссылке друга участвуют только новые подписчики. */
+  async function showBarred(ctx: Context, g: Giveaway) {
+    const channels = await getChannels(db, g.id), kb = new InlineKeyboard();
+    for (const c of channels) kb.url(channels.length > 1 ? c.title : t('btn_channel'), c.url).row();
+    await render(ctx, T.barredText(g, channels), kb.text(t('btn_rules'), `u:${g.id}`));
+  }
+
+  const noticeKb = () => new InlineKeyboard().text(t('btn_all'), 'p');
+  const showClosed = (ctx: Context, g: Giveaway) => render(ctx, t('closed', { статус: T.statusNote(g) || 'Приём участников закрыт', название: esc(g.title) }), noticeKb());
   async function showMenu(ctx: Context, g: Giveaway, p: P, welcome = false) {
     const kb = menuKb(g.id);
-    if ((await activeGiveaways(db)).some((x) => x.id !== g.id)) kb.row().text('Другие розыгрыши', 'p');
+    if ((await activeGiveaways(db)).some((x) => x.id !== g.id)) kb.row().text(t('btn_other'), 'p');
     await render(ctx, T.menuText(g, p, tz, welcome), kb);
   }
 
@@ -71,32 +80,34 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
     const uid = ctx.from!.id;
     let p = (await getParticipant(db, g.id, uid))!;
     if (p.moderation !== 'none') return showBlocked(ctx, g, p);
-    if (!isAccepting(g)) return p.status === 'active' ? showMenu(ctx, g, p) : render(ctx, `${T.statusNote(g) || 'Приём участников закрыт'}. Сейчас присоединиться нельзя.`, noticeKb());
+    if (!isAccepting(g)) return p.status === 'active' ? showMenu(ctx, g, p) : showClosed(ctx, g);
+    if (p.barred) return showBarred(ctx, g);
     try {
       const { member, result } = await refreshSubscription(db, ctx.api, g.id, uid);
       if (!member) return askSubscribe(ctx, g, explicit);
       p = (await getParticipant(db, g.id, uid))!;
-      if (p.status !== 'active') return render(ctx, 'Приём участников закрыт.', noticeKb());
+      if (p.barred) return showBarred(ctx, g);
+      if (p.status !== 'active') return showClosed(ctx, g);
       return showMenu(ctx, g, p, result!.first);
     } catch (e) {
       if (!(e instanceof ChannelConfigError)) throw e;
       await alertChannelProblem(db, e.message);
-      return render(ctx, 'Сейчас не получается проверить подписку. Мы уже сообщили организатору, попробуйте чуть позже.',
-        new InlineKeyboard().text('Проверить подписку', `c:${g.id}`));
+      return render(ctx, t('check_failed'),
+        new InlineKeyboard().text(t('btn_check'), `c:${g.id}`));
     }
   }
 
   const showBlocked = (ctx: Context, g: Giveaway, p: P) =>
-    render(ctx, T.notification(p.moderation, g, { reason: p.moderation_reason }, tz), new InlineKeyboard().text('📜 Правила', `u:${g.id}`));
+    render(ctx, T.notification(p.moderation, g, { reason: p.moderation_reason }, tz), new InlineKeyboard().text(t('btn_rules'), `u:${g.id}`));
 
   async function showList(ctx: Context) {
     const list = await activeGiveaways(db);
     const past = await db.rows<Giveaway>(`select g.* from giveaways g join participants p on p.giveaway_id = g.id
       where p.user_id = $1 and g.status = 'finished' and g.deleted_at is null order by g.finished_at desc limit 5`, [ctx.from!.id]);
     const kb = new InlineKeyboard();
-    for (const g of list) kb.text('🎁 ' + g.title.slice(0, 50), `j:${g.id}`).row();
-    for (const g of past) kb.text('🏁 ' + g.title.slice(0, 50), `g:${g.id}`).row();
-    await render(ctx, list.length ? 'Выберите розыгрыш:' : 'Сейчас нет активных розыгрышей. Следите за новостями в канале Nova Donat.' + (past.length ? '\n\nПрошедшие:' : ''), kb);
+    for (const g of list) kb.text(t('btn_active', { название: g.title.slice(0, 50) }), `j:${g.id}`).row();
+    for (const g of past) kb.text(t('btn_past', { название: g.title.slice(0, 50) }), `g:${g.id}`).row();
+    await render(ctx, list.length ? t('list') : t('list_empty') + (past.length ? '\n\n' + t('list_past') : ''), kb);
   }
 
   async function start(ctx: Context, payload: string) {
@@ -115,8 +126,9 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
     const r = await register(db, u, { code, source, giveawayId: aimed ?? only });
     if (r.result === 'no_giveaway') return showList(ctx);
     const g = (await getGiveaway(db, r.giveaway_id!))!;
-    if (r.result === 'closed') return render(ctx, `${T.statusNote(g) || 'Приём участников закрыт'}: «${esc(g.title)}»`, noticeKb());
+    if (r.result === 'closed') return showClosed(ctx, g);
     if (!code && !aimed && r.result === 'exists' && active.length > 1) return showList(ctx);
+    if (aimed) await liftBar(db, g.id, u.id);
     return checkAndShow(ctx, g, false);
   }
 
@@ -151,7 +163,7 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
   const priv = bot.chatType('private');
   priv.use(async (ctx, next) => {
     if (actions.allow(ctx.from.id)) return next();
-    if (ctx.callbackQuery) await ctx.answerCallbackQuery({ text: 'Слишком часто. Подождите несколько секунд.' });
+    if (ctx.callbackQuery) await ctx.answerCallbackQuery({ text: t('too_fast') });
   });
 
   priv.command('start', (ctx) => start(ctx, ctx.match.trim()));
@@ -164,12 +176,12 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
     if (url.startsWith('https://')) await ctx.reply(text, { reply_markup: new InlineKeyboard().url('Открыть панель', url), protect_content: true });
     else await ctx.reply(`${text}\n\n${url}`, { link_preview_options: { is_disabled: true }, protect_content: true });
   });
-  priv.on('message', (ctx) => ctx.reply('Откройте меню командой /menu'));
+  priv.on('message', (ctx) => ctx.reply(t('unknown'), { parse_mode: 'HTML' }));
 
   priv.callbackQuery('p', async (ctx) => { await showList(ctx); await ctx.answerCallbackQuery(); });
   priv.callbackQuery(/^([mglitrsucjw]):(\d{1,15})(?::(\d{1,6}))?$/, async (ctx) => {
     const kind = ctx.match[1]!, gid = Number(ctx.match[2]), uid = ctx.from.id;
-    if (kind === 'c' && !checks.allow(uid)) return void await ctx.answerCallbackQuery({ text: 'Подождите несколько секунд и попробуйте снова.' });
+    if (kind === 'c' && !checks.allow(uid)) return void await ctx.answerCallbackQuery({ text: t('check_wait') });
     // сразу убираем «часики»; если запрос устарел, это не мешает показать экран
     await ctx.answerCallbackQuery().catch(() => {});
     const g = await getGiveaway(db, gid);
@@ -178,8 +190,8 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
     if (kind === 'w') {
       const prizes = await respond(db, gid, uid);
       const contact = await getContact(db), kb = new InlineKeyboard();
-      if (contact) kb.url('✉️ Написать администратору', T.contactUrl(contact, g)).row();
-      return render(ctx, prizes ? T.respondedText(g, prizes, contact) : 'Этот приз уже не закреплён за вами. Если это ошибка, напишите организатору.', kb.text('Все розыгрыши', 'p'));
+      if (contact) kb.url(t('btn_contact'), T.contactUrl(contact, g)).row();
+      return render(ctx, prizes ? T.respondedText(g, prizes, contact) : t('claim_lost'), kb.text(t('btn_all'), 'p'));
     }
     if (kind === 'u') return render(ctx, T.rulesText(g), backKb(gid));
     let p = await getParticipant(db, gid, uid);
@@ -189,7 +201,7 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
     }
     if (!p) {
       const r = await register(db, ctx.from, { giveawayId: gid });
-      if (r.result !== 'created' && r.result !== 'exists') return render(ctx, 'Приём участников закрыт.', noticeKb());
+      if (r.result !== 'created' && r.result !== 'exists') return showClosed(ctx, g);
       return checkAndShow(ctx, g, false);
     }
     if (kind === 'c' || kind === 'j') return checkAndShow(ctx, g, kind === 'c');
@@ -201,9 +213,9 @@ export function createBot(cfg: Config, db: Db, log: Logger, botInfo?: NonNullabl
       case 'm':
       case 'r': return showMenu(ctx, g, p); // r: кнопка рейтинга в старых сообщениях
       case 'l': return render(ctx, T.linkText(g, link), new InlineKeyboard()
-        .copyText('Скопировать ссылку', link).row()
-        .url('Отправить друзьям', `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(`Участвуй в розыгрыше «${g.title}»`)}`).row()
-        .text('← Меню', `m:${gid}`));
+        .copyText(t('btn_copy'), link).row()
+        .url(t('btn_share'), `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(T.shareText(g))}`).row()
+        .text(t('btn_back'), `m:${gid}`));
       case 'i': return render(ctx, T.invitesText(await referralStats(db, gid, uid),
         await db.rows(`select r.status, u.username, u.first_name, u.last_name from referrals r join users u on u.id = r.invitee_id
           where r.giveaway_id = $1 and r.inviter_id = $2 order by r.id desc limit 10`, [gid, uid])), backKb(gid));

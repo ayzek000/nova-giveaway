@@ -15,6 +15,10 @@ export const getParticipant = (db: Db, gid: number, uid: number) =>
   db.one<Participant & { code: string }>(`select p.*, l.code from participants p join referral_links l using (giveaway_id, user_id)
     where p.giveaway_id = $1 and p.user_id = $2`, [gid, uid]);
 
+/** Человек сам пришёл из поста в канале или по рекламной ссылке: запрет касался только ссылки друга. */
+export const liftBar = (db: Db, gid: number, uid: number) =>
+  db.query('update participants set barred = false where giveaway_id = $1 and user_id = $2 and barred', [gid, uid]);
+
 /** Место в рейтинге: по числу приглашений, при равенстве выше тот, кто набрал раньше. */
 export async function getRank(db: Db, gid: number, uid: number): Promise<number | null> {
   return (await db.one(`select case when me.status = 'active' then 1 + (select count(*) from participants p
@@ -47,6 +51,6 @@ export async function referralStats(db: Db, gid: number, uid: number) {
 export const nudgePending = (db: Db, hours: number) =>
   db.query(`with due as (update participants p set nudged_at = now() from giveaways g, users u
       where g.id = p.giveaway_id and u.id = p.user_id and is_accepting(g) and not u.bot_blocked
-        and p.status = 'pending' and p.nudged_at is null and p.created_at <= now() - make_interval(hours => $1)
+        and p.status = 'pending' and not p.barred and p.nudged_at is null and p.created_at <= now() - make_interval(hours => $1)
       returning p.giveaway_id, p.user_id)
     insert into jobs (kind, payload, priority) select 'notify', jsonb_build_object('type','nudge','user_id',user_id,'giveaway_id',giveaway_id), 50 from due`, [hours]);

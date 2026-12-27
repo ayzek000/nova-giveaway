@@ -1,5 +1,6 @@
 import { GrammyError, type Api } from 'grammy';
 import type { Db, Q } from '../db.js';
+import { t } from '../bot/templates.js';
 import { announceText, participateUrl, splitHtml, resultsText } from '../bot/texts.js';
 import { audit } from './audit.js';
 import { currentWinners } from './draw.js';
@@ -25,7 +26,7 @@ export interface GiveawayInput {
   base_tickets: number; tickets_per_referral: number;
   /** За каждые bonus_every друзей ещё bonus_tickets билетов; 0 и 0 = без бонуса */
   bonus_every: number; bonus_tickets: number;
-  one_prize_per_user: boolean; referral_new_users_only: boolean; referral_new_subs_only: boolean;
+  one_prize_per_user: boolean; referral_new_users_only: boolean; referral_new_subs_only: boolean; block_subscribed: boolean;
   /** Сколько часов победитель может отвечать; 0 = без срока */
   claim_hours: number;
 }
@@ -84,8 +85,8 @@ export async function saveGiveaway(db: Db, api: Api, botId: number, tz: string, 
       }
       const r = await q.query(`update giveaways set title=$2, description=$3, rules=$4, banner=$5, starts_at=$6::timestamp at time zone $8,
           ends_at=$7::timestamp at time zone $8, base_tickets=$9, tickets_per_referral=$10, one_prize_per_user=$11,
-          referral_new_users_only=$12, claim_hours=$13, bonus_every=$14, bonus_tickets=$15, referral_new_subs_only=$16, reminder_sent_at=null, updated_at=now() where id=$1 and status in ('draft','scheduled')`,
-        [gid, i.title.trim(), i.description, i.rules, i.banner, i.starts_at, i.ends_at, tz, i.base_tickets, i.tickets_per_referral, i.one_prize_per_user, i.referral_new_users_only, i.claim_hours, i.bonus_every, i.bonus_tickets, i.referral_new_subs_only]);
+          referral_new_users_only=$12, claim_hours=$13, bonus_every=$14, bonus_tickets=$15, referral_new_subs_only=$16, block_subscribed=$17, reminder_sent_at=null, updated_at=now() where id=$1 and status in ('draft','scheduled')`,
+        [gid, i.title.trim(), i.description, i.rules, i.banner, i.starts_at, i.ends_at, tz, i.base_tickets, i.tickets_per_referral, i.one_prize_per_user, i.referral_new_users_only, i.claim_hours, i.bonus_every, i.bonus_tickets, i.referral_new_subs_only || i.block_subscribed, i.block_subscribed]);
       if (!r.rowCount) throw new UserError('Розыгрыш уже запущен. Обновите страницу');
       await q.query('delete from giveaway_channels where giveaway_id = $1', [gid]);
       for (const [n, c] of channels.entries())
@@ -153,7 +154,7 @@ async function sendAnnounce(db: Db, api: Api, bot: string, tz: string, g: Giveaw
   const prizes = await getPrizes(db, g.id);
   const channels = await db.rows<Channel>('select * from giveaway_channels where giveaway_id = $1 order by position', [g.id]);
   const text = (limit: number) => announceText(g, prizes, channels, tz, limit);
-  const o = { parse_mode: 'HTML' as const, reply_markup: { inline_keyboard: [[{ text: 'Участвовать', url: participateUrl(bot, g.id) }]] } };
+  const o = { parse_mode: 'HTML' as const, reply_markup: { inline_keyboard: [[{ text: t('btn_participate'), url: participateUrl(bot, g.id) }]] } };
   try {
     // подпись к картинке короче обычного сообщения: лимит Telegram 1024 символа
     if (g.banner) await api.sendPhoto(chatId, g.banner, { ...o, caption: text(1000) });
@@ -237,9 +238,9 @@ export async function publishResults(db: Db, api: Api, actor: number, id: number
 export async function copyGiveaway(db: Db, actor: number, id: number): Promise<number> {
   return db.tx(async (q) => {
     const n = (await q.query(`insert into giveaways (title, description, rules, banner, starts_at, ends_at, base_tickets, tickets_per_referral,
-        bonus_every, bonus_tickets, one_prize_per_user, referral_new_users_only, referral_new_subs_only, claim_hours, created_by)
+        bonus_every, bonus_tickets, one_prize_per_user, referral_new_users_only, referral_new_subs_only, block_subscribed, claim_hours, created_by)
       select left(title, 190) || ' (копия)', description, rules, banner, date_trunc('minute', now()), date_trunc('minute', now()) + (ends_at - starts_at), base_tickets, tickets_per_referral,
-        bonus_every, bonus_tickets, one_prize_per_user, referral_new_users_only, referral_new_subs_only, claim_hours, $2 from giveaways where id = $1 and deleted_at is null returning id`, [id, actor])).rows[0]?.id;
+        bonus_every, bonus_tickets, one_prize_per_user, referral_new_users_only, referral_new_subs_only, block_subscribed, claim_hours, $2 from giveaways where id = $1 and deleted_at is null returning id`, [id, actor])).rows[0]?.id;
     if (!n) throw new UserError('Розыгрыш не найден');
     await q.query('insert into giveaway_channels (giveaway_id, chat_id, title, url, position) select $2, chat_id, title, url, position from giveaway_channels where giveaway_id = $1', [id, n]);
     await q.query('insert into prizes (giveaway_id, place, title, description) select $2, place, title, description from prizes where giveaway_id = $1', [id, n]);

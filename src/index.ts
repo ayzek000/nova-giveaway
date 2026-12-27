@@ -2,6 +2,7 @@ import { run, sequentialize, type RunnerHandle } from '@grammyjs/runner';
 import { Api, Bot } from 'grammy';
 import { pino } from 'pino';
 import { ALLOWED_UPDATES, createBot, safeHandle } from './bot/bot.js';
+import { loadTexts, setCommands } from './bot/templates.js';
 import { loadConfig } from './config.js';
 import { Db } from './db.js';
 import { ensureOwners } from './domain/admins.js';
@@ -21,7 +22,8 @@ await ensureOwners(db, cfg.OWNER_IDS);
 
 const bot = createBot(cfg, db, log);
 await bot.init();
-await bot.api.setMyCommands([{ command: 'start', description: 'Участвовать в розыгрыше' }, { command: 'menu', description: 'Меню' }]);
+await loadTexts(db);
+await setCommands(bot.api);
 
 const app = await createServer(cfg, db, bot, log);
 await app.listen({ port: cfg.PORT, host: cfg.HOST });

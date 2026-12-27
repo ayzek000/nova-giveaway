@@ -2,6 +2,7 @@ import { GrammyError, InputFile, type Api } from 'grammy';
 import type { Logger } from 'pino';
 import type { Config } from '../config.js';
 import type { Db } from '../db.js';
+import { loadTexts, t } from '../bot/templates.js';
 import { contactUrl, notification } from '../bot/texts.js';
 import { createBackup } from '../domain/backup.js';
 import { drawStep, failDraw } from '../domain/draw.js';
@@ -148,8 +149,8 @@ export class Worker {
         if (winner || d.type === 'results') data.contact = await getContact(this.db);
         if (d.type === 'reminder' && p?.status !== 'active') return;
         return this.send(d.user_id, notification(d.type, g, data, this.cfg.TIMEZONE),
-          winner ? [{ text: '✅ Я на связи', callback_data: 'w:' + g.id }, ...(data.contact ? [{ text: '✉️ Написать администратору', url: contactUrl(data.contact, g) }] : [])]
-            : [d.type === 'unsubscribed' ? { text: 'Проверить подписку', callback_data: 'c:' + g.id } : { text: 'Открыть меню', callback_data: 'm:' + g.id }]);
+          winner ? [{ text: t('btn_here'), callback_data: 'w:' + g.id }, ...(data.contact ? [{ text: t('btn_contact'), url: contactUrl(data.contact, g) }] : [])]
+            : [d.type === 'unsubscribed' ? { text: t('btn_check'), callback_data: 'c:' + g.id } : { text: t('btn_menu'), callback_data: 'm:' + g.id }]);
       }
       default: throw new Error('неизвестный тип задачи: ' + job.kind);
     }
@@ -171,8 +172,8 @@ export class Worker {
       return void await alertChannelProblem(this.db, e.message);
     }
     await this.send(userId, notification('nudge', g, { channels }, this.cfg.TIMEZONE), [
-      ...channels.map((c) => ({ text: channels.length > 1 ? `Подписаться: ${c.title}` : 'Подписаться на канал', url: c.url })),
-      { text: 'Проверить подписку', callback_data: 'c:' + g.id }]);
+      ...channels.map((c) => ({ text: channels.length > 1 ? t('btn_subscribe_many', { канал: c.title }) : t('btn_subscribe'), url: c.url })),
+      { text: t('btn_check'), callback_data: 'c:' + g.id }]);
   }
 
   /** Резервная копия уходит владельцу файлом в личный чат. */
@@ -211,6 +212,7 @@ export class Worker {
 
   /** Смена статусов по расписанию и напоминания. */
   async schedule(now = localTime(this.cfg.TIMEZONE)) {
+    await loadTexts(this.db);
     await requeueStuck(this.db);
     await expireClaims(this.db);
     const hour = Number(now.slice(11, 13));

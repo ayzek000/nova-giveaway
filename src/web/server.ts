@@ -29,7 +29,7 @@ const nav = (a: Admin) => [
   { href: '/', label: 'Обзор' }, { href: '/giveaways', label: 'Розыгрыши' }, { href: '/users', label: 'Участники' }, { href: '/suspicious', label: 'Проверка' },
   ...(can(a, 'broadcast') ? [{ href: '/broadcasts', label: 'Рассылки' }] : []),
   { href: '/status', label: 'Состояние' },
-  ...(a.role === 'owner' ? [{ href: '/admins', label: 'Администраторы' }, { href: '/audit', label: 'Журнал' }, { href: '/settings', label: 'Настройки' }] : []),
+  ...(a.role === 'owner' ? [{ href: '/admins', label: 'Администраторы' }, { href: '/texts', label: 'Тексты бота' }, { href: '/audit', label: 'Журнал' }, { href: '/settings', label: 'Настройки' }] : []),
 ];
 const safeEqual = (a: string, b: string) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && timingSafeEqual(x, y); };
 

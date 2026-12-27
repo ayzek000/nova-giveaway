@@ -61,6 +61,23 @@ export const CLIENT_JS = String.raw`
       t.setRangeText(open + sel + close, from, to, 'end'); t.focus();
     });
   });
+  // эмодзи и подстановки: вставить туда, где стоит курсор
+  $$('[data-ins]').forEach((b) => {
+    const box = b.closest('[data-tools]'); if (box) box.hidden = false;
+    b.disabled = false;
+    b.addEventListener('click', () => {
+      const t = b.form.elements.text;
+      t.setRangeText(b.dataset.ins, t.selectionStart, t.selectionEnd, 'end'); t.focus();
+    });
+  });
+  // не потерять несохранённый текст при уходе со страницы
+  $$('form[data-guard]').forEach((f) => {
+    let dirty = f.dataset.guard === 'dirty';
+    f.addEventListener('input', () => { dirty = true; });
+    f.addEventListener('click', (e) => { if (e.target.closest('[data-ins],[data-wrap]')) dirty = true; });
+    f.addEventListener('submit', () => { dirty = false; });
+    addEventListener('beforeunload', (e) => { if (dirty) e.preventDefault(); });
+  });
   $$('[data-copy]').forEach((b) => {
     if (!navigator.clipboard) return;
     b.hidden = false;

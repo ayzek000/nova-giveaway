@@ -42,7 +42,9 @@ export async function checkMembership(db: Db, api: Api, userId: number, channels
 export interface SubResult { before: string; after: string; first: boolean; accepting: boolean }
 
 export async function applySubscription(db: Db, giveawayId: number, userId: number, subscribed: boolean): Promise<SubResult | null> {
-  return (await db.one('select set_subscription($1,$2,$3) r', [giveawayId, userId, subscribed]))!.r;
+  const r: SubResult | null = (await db.one('select set_subscription($1,$2,$3) r', [giveawayId, userId, subscribed]))!.r;
+  // при запрете на участие подписка есть, а участия нет: поздравлять не с чем
+  return r && { ...r, first: r.first && r.after === 'active' };
 }
 
 /** Был ли приглашённый новым для канала. Вызывать до зачёта подписки. */
