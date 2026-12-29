@@ -30,3 +30,22 @@ test('назначение на позднее место при нехватк�
   expect(pickWinners({ ...options, assignment: { place: 3, user_id: 1 } })).toEqual([{ place: 3, user_id: 1, tickets: 1 }]);
   expect(pickWinners({ ...options, assignment: { place: 1, user_id: 2 } })).toEqual([{ place: 1, user_id: 1, tickets: 1 }]);
 });
+
+test('старые протоколы без назначения и с одним назначением воспроизводятся', () => {
+  const options = { ...base, seed: 'ab'.repeat(32), entries, places: 5, onePrizePerUser: false };
+  expect(pickWinners(options).map(w => w.user_id)).toEqual([3, 3, 3, 3, 3]);
+  expect(pickWinners({ ...options, assignment: { place: 2, user_id: 1 } }).map(w => w.user_id)).toEqual([3, 1, 3, 3, 3]);
+});
+
+test('оба назначения резервируются до выбора свободных мест, порядок назначения не важен', () => {
+  const options = { ...base, seed: 'ab'.repeat(32), entries, places: 5 };
+  const a = { place: 3, user_id: 3 }, b = { place: 5, user_id: 2 };
+  const picks = pickWinners({ ...options, assignment: [b, a] });
+  expect(picks.map(w => [w.place, w.user_id])).toEqual([[1, 1], [3, 3], [5, 2]]);
+  expect(pickWinners({ ...options, assignment: [a, b] })).toEqual(picks);
+  const same = { ...b, user_id: 3 };
+  expect(() => pickWinners({ ...options, assignment: [a, same] })).toThrow();
+  expect(() => pickWinners({ ...options, assignment: [a, { ...b, place: 3 }] })).toThrow();
+  const repeated = pickWinners({ ...options, onePrizePerUser: false, assignment: [a, same] });
+  expect(repeated.filter(w => [3, 5].includes(w.place)).map(w => w.user_id)).toEqual([3, 3]);
+});

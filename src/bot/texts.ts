@@ -103,9 +103,24 @@ export function rulesText(g: Giveaway) {
 }
 
 const winnerTag = (w: any) => w.username ? '@' + esc(w.username) : `<a href="tg://user?id=${w.user_id}">${esc(displayName({ ...w, id: w.user_id }))}</a>`;
-export const resultsText = (g: Giveaway, winners: any[], contact: string | null) => t('results', {
-  название: esc(g.title), мошенники: scam(contact), участников: String(winners[0].entries_count), всего_билетов: String(winners[0].total_tickets),
-  победители: winners.map((w) => t('line_winner', { медаль: medal(w.place), победитель: winnerTag(w), приз: esc(w.prize) })).join('\n') });
+const newYearMedals = ['🥇', '🥈', '🥉', '🎄', '🎅'];
+// В карточке приза значки могут стоять после названия или суммы. Меняем только отображение в посте.
+const newYearPrize = (title: string) => title
+  .replace(/^(Telegram Premium\b.+?)\s*💎$/i, '💎 $1')
+  .replace(/^(\d+)\s*⭐️?\s*(Telegram Stars)$/i, '⭐️ $1 $2');
+
+export function resultsText(g: Giveaway, winners: any[], contact: string | null) {
+  const holiday = /\bNOVA\s+NEW\s+YEAR\s+GIVEAWAY\b/i.test(g.title);
+  const lines = winners.map(w => holiday
+    ? t('line_winner_new_year', { медаль: newYearMedals[w.place - 1] ?? '🎁', место: String(w.place),
+        победитель: winnerTag(w), приз: esc(newYearPrize(w.prize)) })
+    : t('line_winner', { медаль: medal(w.place), победитель: winnerTag(w), приз: esc(w.prize) }));
+  return t(holiday ? 'results_new_year' : 'results', {
+    название: esc(g.title), участников: String(winners[0].entries_count), всего_билетов: String(winners[0].total_tickets),
+    победители: lines.join(holiday ? '\n\n' : '\n'), мест: String(winners.length),
+    кнопка: esc(t('btn_here')), админ: esc(contact), мошенники: scam(contact),
+  });
+}
 
 const wonList = (prizes: { place: number; title: string }[]) => prizes.map((p) => t('line_place', { место: String(p.place), приз: esc(p.title) })).join('\n');
 export const respondedText = (g: Giveaway, prizes: { place: number; title: string }[], contact: string | null) =>

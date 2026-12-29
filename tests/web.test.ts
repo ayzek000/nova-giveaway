@@ -31,6 +31,62 @@ test('вход: без сессии нельзя, ссылка одноразо�
   expect(h.tg.to(77).some((m) => JSON.stringify(m).includes('login'))).toBe(false);
 });
 
+test.each([1, 2])('подарок за активность виден только в панели после проверки, первое место у %i', async (first) => {
+  const id = await h.giveaway({ prizes: Array.from({ length: 5 }, (_, i) => ({ title: 'Приз ' + (i + 1), description: '' })) });
+  const url = '/giveaways/' + id, heading = 'Подарок за активность';
+  const owner = await signIn(OWNER);
+  const page = async (session = owner) => (await app.inject({ url, cookies: session.cookies })).body;
+  await h.join(1, id);
+  await h.join(2, id, await h.code(id, 1));
+  await h.join(3, id, await h.code(id, 1));
+  await h.join(4, id, await h.code(id, 2));
+  await h.join(5, id);
+  await owner.post(url + '/assignment', { target: String(first), place: '1' });
+  expect(await page()).not.toContain(heading);
+  await owner.post(url + '/action', { action: 'finish', confirm: 'yes' });
+  await owner.post(url + '/draw', { confirm: 'yes' });
+  expect(await page()).not.toContain(heading);
+  await h.worker.drain();
+  const candidate = first === 1 ? 2 : 1;
+  const card = (await page()).split(heading)[1]?.split('</section>')[0];
+  expect(card).toContain(`href="/users/${candidate}">@user${candidate}</a>`);
+  expect(card).toContain(first === 1 ? '1 подтверждённое приглашение' : '2 подтверждённых приглашения');
+  expect(card).toContain('Участник уже в числе победителей');
+  await saveAdmin(h.db, OWNER, [OWNER], { user_id: 901, name: 'Мод', role: 'admin', permissions: ['moderation'], active: true });
+  expect(await page(await signIn(901))).not.toContain(heading);
+  const winners = () => h.db.rows('select place, user_id from current_winners order by place');
+  const before = await winners();
+  expect(before).toHaveLength(5);
+  expect(before[0]!.user_id).toBe(first);
+  await owner.post(url + '/publish');
+  await h.worker.drain();
+  expect(await winners()).toEqual(before);
+  expect(await page()).toContain(heading);
+  expect(h.tg.sent.some(m => m.text.includes(heading))).toBe(false);
+});
+
+test('в панели можно независимо добавить, изменить и снять второе назначение', async () => {
+  const gid = await h.giveaway();
+  for (const uid of [1, 2, 3]) await h.join(uid, gid);
+  const s = await signIn(OWNER);
+  const url = '/giveaways/' + gid;
+  const page = async () => (await app.inject({ url, cookies: s.cookies })).body;
+  const first = { place: 1, user_id: 1 };
+  const saved = async () => (await h.db.one('select assignment from giveaways where id=$1', [gid]))!.assignment;
+  await s.post(url + '/assignment', { place: '1', target: '@user1' });
+  expect(await page()).toContain('Закрепить ещё одно место');
+  await s.post(url + '/assignment', { place: '2', target: '2' });
+  expect(await saved()).toEqual([first, { place: 2, user_id: 2 }]);
+  expect(await page()).toContain('Снять назначение с места №2');
+  await s.post(url + '/assignment', { place: '2', expected: '2', target: '@user3' });
+  await s.post(url + '/assignment', { place: '2', expected: '2', clear: 'yes' }); // устаревшая форма
+  expect(await saved()).toEqual([first, { place: 2, user_id: 3 }]);
+  await s.post(url + '/assignment', { place: '2', expected: '3', clear: 'yes' });
+  expect(await saved()).toEqual(first);
+  await s.post(url + '/assignment', { place: '1', expected: '1', clear: 'yes' });
+  expect(await saved()).toBeNull();
+});
+
 test('CSRF и права администратора', async () => {
   const g = await h.giveaway();
   await h.join(1, g);
@@ -85,6 +141,7 @@ test('полный цикл розыгрыша через панель', async (
   await h.worker.drain();
   const n = h.tg.to(-1001234567890).length, users = h.tg.to(1).length + h.tg.to(2).length;
   expect(await page()).toMatch(/Предпросмотр итогов[\s\S]*Поздравляем победителей[\s\S]*Отправить участникам/);
+  expect(await page()).not.toContain('Подарок за активность'); // нет подтверждённых приглашений
   await s.post(url + '/publish', { sample: '1' });
   await h.worker.drain();
   expect(h.tg.last(OWNER).text).toContain('Итоги розыгрыша');

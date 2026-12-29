@@ -14,8 +14,8 @@ import { announceText, resultsText } from '../bot/texts.js';
 import { getRank, leaderboard, referralStats } from '../domain/participants.js';
 import { getContact, getSettings, parseContact, saveContact, saveSettings, SETTINGS, type Settings } from '../domain/settings.js';
 import { getChannels } from '../domain/subscriptions.js';
-import { can, PERMISSIONS, UserError, type Giveaway } from '../domain/types.js';
-import { displayName, esc, fmtDate, toCsv } from '../util.js';
+import { assignmentList, can, PERMISSIONS, UserError, type Giveaway } from '../domain/types.js';
+import { displayName, esc, fmtDate, plural, toCsv } from '../util.js';
 import { html, Raw, type V } from './html.js';
 import type { Ctx } from './server.js';
 
@@ -215,7 +215,15 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
     const act = (action: string, label: string, cls = '') => html`<form method="post" action="/giveaways/${id}/action">${csrf(req)}<input type="hidden" name="action" value="${action}"><button class="${cls}">${label}</button></form>`;
     const confirmAct = (action: string, label: string, warn: string) => html`<details><summary>${label}</summary><form method="post" action="/giveaways/${id}/action">${csrf(req)}<input type="hidden" name="action" value="${action}"><label class="chk"><input type="checkbox" name="confirm" value="yes" required><span>${warn}</span></label><button class="bad">${label}</button></form></details>`;
     const mg = can(req.admin, 'giveaways'), dr = can(req.admin, 'draw');
+    const assignments = assignmentList(g.assignment);
+    const canAssign = dr && g.status === 'active' && g.ends_at > new Date();
+    const available = prizes.filter(p => !assignments.some(a => a.place === p.place));
     const completed = draws.some((d) => d.status === 'completed');
+    // Подсказка только для панели. Рейтинг уже отсортирован с учётом времени приглашений.
+    const first = winners.find(w => w.place === 1);
+    const gift = dr && g.status === 'finished' && draws[0]?.status === 'completed' && first?.draw_id === draws[0].id
+      ? top.rows.find(r => r.confirmed_referrals > 0 && r.user_id !== first.user_id) : undefined;
+    const giftPlaces = gift ? winners.filter(w => w.user_id === gift.user_id).map(w => w.place) : [];
     const won = winners.filter((w) => w.claim), given = won.filter((w) => w.delivered_at).length;
     const late = won.filter((w) => !w.delivered_at && !w.responded_at && w.deadline_at && w.deadline_at <= new Date()).length;
     const answer = (w: any): [string, string] => w.delivered_at ? ['Приз выдан', 'ok'] : w.responded_at ? ['На связи', 'ok'] : !w.deadline_at ? ['Ждём ответа', ''] : w.deadline_at <= new Date() ? ['Не ответил в срок', 'bad'] : [`Ждём до ${date(w.deadline_at)}`, 'warn'];
@@ -249,17 +257,29 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
       ${mg ? html`<form method="post" action="/giveaways/${id}/copy">${csrf(req)}<button class="sec" title="Новый черновик с теми же условиями">Создать копию</button></form>` : ''}<a class="btn sec" href="/giveaways/${id}/participants">Участники</a></div></div>
       ${next}
       ${['draft', 'scheduled'].includes(g.status) ? '' : html`<div class="tiles">${tile('Зарегистрировано', s.total, 'Все, кто открыл этот розыгрыш в боте')}${tile('Участвуют', s.active, 'Подписаны, их билеты действуют')}${tile('Не подписались', s.pending, 'Открыли бота, но подписку не подтвердили; билетов нет')}${tile('Отписались', s.inactive, 'Ушли из канала; билеты вернутся, если подпишутся до конца')}${tile('Ограничены', s.moderated, 'Ограничены или дисквалифицированы администратором')}${tile('Приглашений', s.refs, 'Приглашённые друзья, которые сейчас подписаны')}${tile('Билетов в игре', s.tickets, 'Из них случайно выбираются победители')}</div>`}
-      ${g.assignment || (dr && g.status === 'active' && g.ends_at > new Date()) ? html`<div class="card">
+      ${assignments.length || canAssign ? html`<div class="card">
         <h2>Выбор организатора</h2>
-        ${g.assignment ? html`<p>${g.assignment.place} место закреплено за <a href="/users/${g.assignment.user_id}">ID ${g.assignment.user_id}</a>.</p>` : ''}
-        ${dr && g.status === 'active' && g.ends_at > new Date() ? html`
-          <p class="mut">Можно закрепить одно место. Назначение видно в правилах и итогах. Если у участника не будет действующих билетов, место разыграется случайно. Уже отправленные анонсы придётся обновить вручную.</p>
+        ${canAssign ? html`<p class="mut">Можно закрепить до двух мест. Укажите их в правилах и проверьте ранее опубликованные анонсы. Бот не добавляет эту информацию автоматически. Если у участника не останется действующих билетов, его место разыграется случайно.</p>` : ''}
+        ${assignments.map(a => html`<p><strong>${a.place} место закреплено за <a href="/users/${a.user_id}">ID ${a.user_id}</a></strong> · ${prizes.find(p => p.place === a.place)?.title}</p>
+          ${canAssign ? html`<div class="row">
+            <details><summary>Изменить назначение</summary>
+              <form method="post" action="/giveaways/${id}/assignment">${csrf(req)}
+                <input type="hidden" name="place" value="${a.place}"><input type="hidden" name="expected" value="${a.user_id}">
+                <label>Новый участник<input name="target" placeholder="@username или Telegram ID" required></label>
+                <button>Изменить ${a.place} место</button>
+              </form>
+            </details>
+            <form method="post" action="/giveaways/${id}/assignment">${csrf(req)}
+              <input type="hidden" name="place" value="${a.place}"><input type="hidden" name="expected" value="${a.user_id}">
+              <button class="sec small" name="clear" value="yes">Снять назначение с места №${a.place}</button>
+            </form>
+          </div>` : ''}`)}
+        ${canAssign && assignments.length < 2 && available.length ? html`
           <form method="post" action="/giveaways/${id}/assignment">${csrf(req)}
-            <label>Участник<input name="target" placeholder="@abcc или Telegram ID" required></label>
-            <label>Место<select name="place">${prizes.map(p => html`<option value="${p.place}">${p.place}. ${p.title}</option>`)}</select></label>
-            <button>${g.assignment ? 'Изменить назначение' : 'Закрепить место'}</button>
+            <label>Участник<input name="target" placeholder="@username или Telegram ID" required></label>
+            <label>Свободное место<select name="place">${available.map(p => html`<option value="${p.place}">${p.place}. ${p.title}</option>`)}</select></label>
+            <button>${assignments.length ? 'Закрепить ещё одно место' : 'Закрепить место'}</button>
           </form>
-          ${g.assignment ? html`<form method="post" action="/giveaways/${id}/assignment">${csrf(req)}<button class="sec" name="clear" value="yes">Снять назначение</button></form>` : ''}
         ` : ''}
       </div>` : ''}
       ${showPost ? html`<div class="card"><h2>Анонс в канал</h2>
@@ -281,6 +301,13 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
           <label>Причина<input name="reason" required minlength="5"></label><label>Для подтверждения введите слово ПОВТОРИТЬ<input name="word" required autocomplete="off"></label><button class="bad">Выбрать повторно</button></form></details>` : ''}
         ${draws.length ? html`<details><summary>История выборов (${draws.length})</summary><div class="scroll"><table><tr><th>№</th><th>Дата</th><th>Состояние</th><th>Участников / билетов</th><th>Протокол</th></tr>
           ${draws.map((d) => html`<tr><td>${d.draw_no}</td><td>${date(d.completed_at ?? d.started_at)}</td><td>${{ verifying: 'Перепроверка', completed: 'Действует', failed: 'Не выполнен', superseded: 'Заменён' }[d.status as string]}${d.error ? html`<br><span class="mut">${d.error}</span>` : ''}${d.reason ? html`<br><span class="mut">Причина: ${d.reason}</span>` : ''}</td><td>${d.entries_count ? `${num(d.entries_count)} / ${num(d.total_tickets)}` : '—'}</td><td>${d.seed && dr ? html`<a href="/draws/${d.id}">Скачать JSON</a>` : '—'}</td></tr>`)}</table></div></details>` : ''}</div>` : ''}
+      ${gift ? html`<section class="card" aria-labelledby="activity-gift">
+        <div class="top"><h2 id="activity-gift">Подарок за активность</h2><span class="badge">Только в панели</span></div>
+        <p><strong><a href="/users/${gift.user_id}">${name(gift)}</a></strong> · ID ${gift.user_id} · ${num(gift.confirmed_referrals)} ${plural(gift.confirmed_referrals, 'подтверждённое приглашение', 'подтверждённых приглашения', 'подтверждённых приглашений')}</p>
+        ${gift.rank > 1 ? html`<p>Лидер по приглашениям занял первое место, поэтому предлагаем следующего участника рейтинга.</p>` : ''}
+        ${giftPlaces.length ? html`<p>Участник уже в числе победителей. ${giftPlaces.length === 1 ? 'Занятое место' : 'Занятые места'} — ${giftPlaces.join(', ')}.</p>` : ''}
+        <p class="mut">Подарок можно вручить отдельно. Бот не отправляет уведомление о нём и не включает его в публикацию итогов.</p>
+      </section>` : ''}
       ${canAd || sources.length ? html`<div class="card"><h2>Реклама: откуда пришли люди</h2>
         <p class="mut">${canAd ? 'Создайте отдельную ссылку для каждого блогера или канала и отправьте ему. Здесь будет видно, сколько людей он привёл.' : 'Сколько участников привёл каждый источник.'}${['draft', 'scheduled'].includes(g.status) ? ' Ссылки начнут работать, когда розыгрыш начнётся.' : ''}</p>
         ${canAd ? html`<form class="row" method="post" action="/giveaways/${id}/ads">${csrf(req)}<input name="title" required maxlength="60" placeholder="Например: блогер Азиз" aria-label="Название ссылки" autocomplete="off" style="flex:1 1 220px;width:auto;margin:0"><button>+ Создать ссылку</button></form><br>` : ''}
@@ -368,7 +395,8 @@ export function pages(app: FastifyInstance, { cfg, db, bot, view, done, need }: 
   app.post('/giveaways/:id/assignment', async (req, reply) => {
     need(req, 'draw');
     const id = paramId(req), b = body(req);
-    await assignPrize(db, id, req.admin.user_id, one(b.target), one(b.clear) === 'yes' ? null : Number(one(b.place)));
+    const clear = one(b.clear) === 'yes';
+    await assignPrize(db, id, req.admin.user_id, clear ? null : one(b.target), idOf(one(b.place)), b.expected === undefined ? null : idOf(one(b.expected)));
     return done(reply, '/giveaways/' + id, 'Выбор организатора обновлён');
   });
   app.post('/giveaways/:id/draw', async (req, reply) => {

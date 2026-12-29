@@ -1,7 +1,11 @@
 export type GiveawayStatus = 'draft' | 'scheduled' | 'active' | 'finished' | 'cancelled';
 export interface Assignment { place: number; user_id: number }
+/** Старые розыгрыши и протоколы хранят одиночное назначение объектом. */
+export type PrizeAssignments = Assignment | [Assignment, Assignment] | null;
+export const assignmentList = (value?: PrizeAssignments): Assignment[] =>
+  Array.isArray(value) ? [...value].sort((a, b) => a.place - b.place) : value ? [value] : [];
 export interface Giveaway {
-  assignment?: Assignment | null;
+  assignment?: PrizeAssignments;
   id: number; title: string; description: string; rules: string; banner: string | null;
   starts_at: Date; ends_at: Date; status: GiveawayStatus; is_paused: boolean;
   base_tickets: number; tickets_per_referral: number; bonus_every: number; bonus_tickets: number; one_prize_per_user: boolean; referral_new_users_only: boolean; referral_new_subs_only: boolean; block_subscribed: boolean;

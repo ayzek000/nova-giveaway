@@ -2,22 +2,38 @@ import { randomBytes } from 'node:crypto';
 import type { Api } from 'grammy';
 import type { Db } from '../db.js';
 import { mapLimit, type Pacer } from '../util.js';
-import { ALGORITHM_VERSION, ASSIGNED_VERSION, hashEntries, pickWinners, type Entry } from './algorithm.js';
+import { algorithmVersion, hashEntries, pickWinners, type Entry } from './algorithm.js';
 import { audit } from './audit.js';
 import { enqueue } from './jobs.js';
 import { ChannelConfigError, getChannels, refreshSubscription } from './subscriptions.js';
-import { UserError, type Giveaway } from './types.js';
+import { assignmentList, UserError, type Giveaway, type PrizeAssignments } from './types.js';
 
-export async function assignPrize(db: Db, gid: number, actor: number, target: string, place: number | null) {
+// pg сериализует JS-массивы как массивы PostgreSQL. Для jsonb передаём JSON явно.
+const assignmentJson = (value?: PrizeAssignments) => value ? JSON.stringify(value) : null;
+
+export async function assignPrize(db: Db, gid: number, actor: number, target: string | null, place: number | null, expected?: number | null) {
   await db.tx(async (q) => {
-    const g = (await q.query(`select assignment from giveaways where id=$1 and deleted_at is null
+    const g = (await q.query(`select assignment, one_prize_per_user from giveaways where id=$1 and deleted_at is null
       and status='active' and ends_at > clock_timestamp() for update`, [gid])).rows[0];
     if (!g) throw new UserError('Назначение доступно только до окончания активного розыгрыша');
-    let assignment = null;
-    if (place !== null) {
+    const current = assignmentList(g.assignment);
+    // Старая форма снятия не указывает место. При двух назначениях она неоднозначна.
+    if (place === null) {
+      if (current.length !== 1) throw new UserError('Уточните место. Обновите страницу');
+      place = current[0]!.place;
+      target = null;
+    }
+    const previous = current.find(a => a.place === place);
+    if (expected !== undefined && expected !== (previous?.user_id ?? null))
+      throw new UserError('Назначение изменилось. Обновите страницу и проверьте участника');
+    const next = current.filter(a => a.place !== place);
+    if (target === null) {
+      if (!previous) throw new UserError('За этим местом никто не закреплён');
+    } else {
       if (!Number.isInteger(place) || place < 1 || place > 100 ||
           !(await q.query('select 1 from prizes where giveaway_id=$1 and place=$2', [gid, place])).rowCount)
         throw new UserError('Выберите призовое место');
+      if (next.length >= 2) throw new UserError('Уже закреплены два места. Сначала снимите одно назначение');
       const key = target.trim();
       if (!key) throw new UserError('Укажите участника');
       const matches = (await q.query(`select u.id, p.status, p.tickets from participants p join users u on u.id=p.user_id
@@ -25,9 +41,13 @@ export async function assignPrize(db: Db, gid: number, actor: number, target: st
       if (matches.length !== 1) throw new UserError('Участник не найден или имя неоднозначно. Укажите Telegram ID');
       const user = matches[0]!;
       if (user.status !== 'active' || !user.tickets) throw new UserError('Нужен активный участник с билетами');
-      assignment = { place, user_id: user.id };
+      if (g.one_prize_per_user && next.some(a => a.user_id === user.id))
+        throw new UserError('Участнику уже назначено другое место. Действует правило «Один человек — один приз»');
+      next.push({ place, user_id: user.id });
+      next.sort((a, b) => a.place - b.place);
     }
-    const saved = await q.query('update giveaways set assignment=$2, updated_at=now() where id=$1 and ends_at > clock_timestamp()', [gid, assignment]);
+    const assignment: PrizeAssignments = next.length === 2 ? [next[0]!, next[1]!] : next[0] ?? null;
+    const saved = await q.query('update giveaways set assignment=$2, updated_at=now() where id=$1 and ends_at > clock_timestamp()', [gid, assignmentJson(assignment)]);
     if (!saved.rowCount) throw new UserError('Розыгрыш окончен');
     await audit(q, actor, 'giveaway.assignment', 'giveaway:' + gid, { before: g.assignment, assignment });
   });
@@ -47,7 +67,7 @@ export async function startDraw(db: Db, giveawayId: number, actor: number, reaso
     if (isRepeat && reason.trim().length < 5) throw new UserError('Для повторного выбора укажите причину');
     const id = (await q.query(`insert into draws (giveaway_id, draw_no, algorithm_version, reason, started_by, assignment)
       values ($1,$2,$3,$4,$5,$6) returning id`,
-      [giveawayId, (prev.at(-1)?.draw_no ?? 0) + 1, g.assignment ? ASSIGNED_VERSION : ALGORITHM_VERSION, reason.trim() || null, actor, g.assignment])).rows[0].id;
+      [giveawayId, (prev.at(-1)?.draw_no ?? 0) + 1, algorithmVersion(g.assignment), reason.trim() || null, actor, assignmentJson(g.assignment)])).rows[0].id;
     await audit(q, actor, isRepeat ? 'draw.repeat' : 'draw.start', 'giveaway:' + giveawayId, { draw_id: id, reason });
     await enqueue(q, 'draw_step', { draw_id: id }, { priority: 5 });
     return id;

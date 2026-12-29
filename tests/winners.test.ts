@@ -236,6 +236,32 @@ test('назначение привязано к ID, сохраняется пр
   expect(h.tg.last(CHANNEL).text).not.toContain('выбор организатора');
 });
 
+test('два назначения сохраняются в протоколе, при отписке освобождается только одно', async () => {
+  const gid = await h.giveaway({ prizes: [1, 2, 3].map(n => ({ title: 'Приз ' + n, description: '' })) });
+  for (const id of [1, 2, 3, 4]) await h.join(id, gid);
+  const set = (id: number, place: number) => assignPrize(h.db, gid, OWNER, String(id), place);
+  await set(2, 2);
+  await expect(set(2, 1)).rejects.toThrow('уже назначено');
+  await set(1, 1);
+  await expect(set(3, 3)).rejects.toThrow('два места');
+  const assignment = [{ place: 1, user_id: 1 }, { place: 2, user_id: 2 }];
+  await giveawayAction(h.db, OWNER, gid, 'finish');
+  for (const reason of ['', 'Перепроверка']) {
+    if (reason) h.tg.members.delete(2);
+    const draw = await startDraw(h.db, gid, OWNER, reason);
+    await h.worker.drain();
+    const p = (await drawProtocol(h.db, draw))!;
+    expect(p.assignment).toEqual(assignment);
+    expect(p.algorithm_version).toBe('nova-draw-v3-two-assigned');
+    expect(p.winners).toEqual(pickWinners({ giveawayId: gid, seed: p.seed, drawNo: p.draw_no, entries: p.entries,
+      places: p.places, onePrizePerUser: p.one_prize_per_user, assignment: p.assignment }));
+    expect(p.winners).toHaveLength(3);
+    expect(p.winners[0]!.user_id).toBe(1);
+    if (reason) expect(p.winners.map(w => w.user_id)).not.toContain(2);
+    else expect(p.winners[1]!.user_id).toBe(2);
+  }
+});
+
 test('если назначенный участник отписался, место разыгрывается по действующим билетам', async () => {
   const gid = await h.giveaway();
   await h.join(1, gid);
