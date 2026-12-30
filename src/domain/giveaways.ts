@@ -3,11 +3,13 @@ import type { Db, Q } from '../db.js';
 import { t } from '../bot/templates.js';
 import { announceText, participateUrl, splitHtml, resultsText } from '../bot/texts.js';
 import { audit } from './audit.js';
-import { currentWinners } from './draw.js';
+import { getAdmin } from './admins.js';
+import { currentWinners, queueDraw } from './draw.js';
+import { enqueue } from './jobs.js';
 import { openClaims } from './prizes.js';
 import { getContact } from './settings.js';
 import { isMember } from './subscriptions.js';
-import { UserError, type Channel, type Giveaway, type Prize } from './types.js';
+import { can, UserError, type Channel, type Giveaway, type Prize } from './types.js';
 
 export const getGiveaway = (db: Db, id: number) =>
   db.one<Giveaway>('select * from giveaways where id = $1 and deleted_at is null', [id]);
@@ -121,10 +123,30 @@ export type Action = 'launch' | 'unschedule' | 'pause' | 'resume' | 'finish' | '
 /** Идущий розыгрыш сначала завершают или отменяют: участники должны узнать, чем он кончился. */
 export const DELETABLE = ['draft', 'scheduled', 'cancelled', 'finished'];
 
+async function mayPublish(q: Q, actor: number) {
+  const admin = await getAdmin(q, actor);
+  return admin && can(admin, 'draw');
+}
+
+export async function setAutoResults(db: Db, id: number, actor: number, enabled: boolean) {
+  await db.tx(async q => {
+    if (!await mayPublish(q, actor)) throw new UserError('Нет права на публикацию итогов');
+    const saved = await q.query(`update giveaways set auto_results_by = $2, updated_at = now()
+      where id = $1 and deleted_at is null and status in ('draft','scheduled','active') and ends_at > clock_timestamp()`,
+      [id, enabled ? actor : null]);
+    if (!saved.rowCount) throw new UserError('Автоматические итоги можно настроить только до окончания розыгрыша');
+    await audit(q, actor, 'giveaway.auto_results', 'giveaway:' + id, { enabled });
+  });
+}
+
 export async function giveawayAction(db: Db, actor: number | null, id: number, action: Action) {
   await db.tx(async (q) => {
     // for update дожидается начислений, которые уже выполняются, и не пускает новые
     const g = (await q.query<Giveaway>(`select * from giveaways where id = $1 and deleted_at is ${action === 'restore' ? 'not null' : 'null'} for update`, [id])).rows[0];
+    const scheduledFinish = action === 'finish' && actor === null;
+    // Между чтением расписания и блокировкой срок могли перенести или завершить вручную.
+    if (scheduledFinish && (g?.status !== 'active' ||
+        !(await q.query('select 1 from giveaways where id=$1 and ends_at <= clock_timestamp()', [id])).rowCount)) return;
     if (!g) throw new UserError('Розыгрыш не найден');
     const need = (...s: string[]) => { if (!s.includes(g.status)) throw new UserError('Действие недоступно в текущем статусе розыгрыша'); };
     let set: string;
@@ -133,19 +155,28 @@ export async function giveawayAction(db: Db, actor: number | null, id: number, a
       case 'unschedule': need('scheduled'); set = `status = 'draft'`; break;
       case 'pause': need('active'); set = 'is_paused = true'; break;
       case 'resume': need('active'); set = 'is_paused = false'; break;
-      case 'finish': need('active'); set = `status = 'finished', finished_at = now(), is_paused = false`; break;
+      case 'finish': need('active'); set = `status = 'finished', finished_at = now(), is_paused = false, auto_results_by = null`; break;
       case 'cancel': need('draft', 'scheduled', 'active'); set = `status = 'cancelled', is_paused = false`; break;
       case 'delete':
         need(...DELETABLE);
-        if ((await q.query(`select 1 from draws where giveaway_id = $1 and status = 'verifying'`, [id])).rowCount) throw new UserError('Идёт выбор победителей. Дождитесь окончания и удалите розыгрыш');
+        if ((await q.query(`select 1 from draws where giveaway_id = $1 and (status = 'verifying' or auto_publish_pending)`, [id])).rowCount) throw new UserError('Идёт выбор победителей или публикация. Дождитесь окончания и удалите розыгрыш');
         // удаление прервало бы рассылку итогов: часть людей не узнала бы результат
-        if ((await q.query(`select 1 from jobs where kind = 'notify' and status in ('queued','running') and payload->>'giveaway_id' = $1::text and payload->>'type' in ('winner','results') limit 1`, [id])).rowCount) throw new UserError('Участникам ещё отправляются итоги. Подождите несколько минут и удалите розыгрыш');
+        if ((await q.query(`select 1 from jobs where kind = 'notify' and status in ('queued','running') and payload->>'giveaway_id' = $1::text and payload->>'type' = 'winner' limit 1`, [id])).rowCount) throw new UserError('Победителям ещё отправляются итоги. Подождите несколько минут и удалите розыгрыш');
         // запланированный возвращается черновиком, чтобы не запуститься сам после восстановления
-        set = `deleted_at = now(), status = case when status = 'scheduled' then 'draft' else status end`; break;
+        set = `deleted_at = now(), auto_results_by = null, status = case when status = 'scheduled' then 'draft' else status end`; break;
       case 'restore': set = 'deleted_at = null'; break;
     }
     await q.query(`update giveaways set ${set}, updated_at = now() where id = $1`, [id]);
     await audit(q, actor, 'giveaway.' + action, 'giveaway:' + id, { from: g.status });
+    if (!scheduledFinish) return;
+    if (!g.auto_results_by) {
+      await enqueue(q, 'admin_alert', { type: 'finished', giveaway_id: id }, { priority: 1, dedupe: 'alert:finished:' + id });
+    } else if (!await mayPublish(q, g.auto_results_by)) {
+      await enqueue(q, 'admin_alert', { type: 'draw_failed', giveaway_id: id, message: 'У включившего автоматический режим больше нет прав. Запустите выбор вручную.' }, { priority: 1 });
+    } else {
+      const draw = await queueDraw(q, g, g.auto_results_by, 1, '', true);
+      await audit(q, null, 'draw.start', 'giveaway:' + id, { draw_id: draw, automatic: true, enabled_by: g.auto_results_by });
+    }
   });
 }
 
@@ -199,38 +230,50 @@ export async function publishAnnounce(db: Db, api: Api, bot: string, tz: string,
   await audit(db, actor, 'giveaway.announce', 'giveaway:' + id, { chat_id: channel.chat_id });
 }
 
-/** Публикует итоги в канале и ставит в очередь уведомления победителям и участникам. */
-export async function publishResults(db: Db, api: Api, actor: number, id: number) {
-  const g = await getGiveaway(db, id);
-  if (!g) throw new UserError('Розыгрыш не найден');
-  const winners = await currentWinners(db, id);
-  if (!winners.length) throw new UserError('Победители ещё не выбраны');
-  if ((await db.one(`select 1 from draws where giveaway_id = $1 and status = 'verifying'`, [id]))) throw new UserError('Идёт повторный выбор победителей');
-  const channel = await db.one<Channel>('select * from giveaway_channels where giveaway_id = $1 order by position limit 1', [id]);
-  // захват до отправки: двойное нажатие не создаст два поста
-  const claimed = await db.query('update giveaways set results_published_at = now() where id = $1 and results_published_at is null', [id]);
-  if (!claimed.rowCount) throw new UserError('Итоги уже опубликованы');
-  const parts = splitHtml(resultsText(g, winners, await getContact(db)));
-  try {
-    await api.sendMessage(channel!.chat_id, parts[0]!, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
-  } catch (e) {
-    await db.query('update giveaways set results_published_at = null where id = $1', [id]);
-    if (e instanceof GrammyError) throw new UserError(`Telegram не принял публикацию: ${e.description}. Проверьте право бота публиковать сообщения в канале`);
-    throw e;
-  }
-  for (const p of parts.slice(1)) await api.sendMessage(channel!.chat_id, p, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
-  await db.tx(async (q) => {
-    const d = winners[0]!.draw_id;
-    await openClaims(q, d, g.claim_hours);
+/** Блокировка общая с заменами и повторным выбором. Уведомления создаём только после отправки всего поста. */
+export async function publishResults(db: Db, api: Api, actor: number, id: number, autoDrawId?: number) {
+  await db.tx(async q => {
+    const g = (await q.query<Giveaway>('select * from giveaways where id = $1 and deleted_at is null for update', [id])).rows[0];
+    if (!g) throw new UserError('Розыгрыш не найден');
+    const draw = (await q.query(`select id, auto_publish_pending, started_by from draws where giveaway_id=$1 and status='completed'`, [id])).rows[0];
+    if (autoDrawId !== undefined) {
+      // Повтор задачи после перезапуска не должен публиковать другой выбор.
+      if (!draw?.auto_publish_pending || draw.id !== autoDrawId || g.results_published_at) return;
+      if (draw.started_by !== actor || !await mayPublish(q, actor)) throw new UserError('Нет права на автоматическую публикацию');
+    } else if (draw?.auto_publish_pending) throw new UserError('Идёт автоматическая публикация');
+    if (g.results_published_at) throw new UserError('Итоги уже опубликованы');
+    if ((await q.query(`select 1 from draws where giveaway_id = $1 and status = 'verifying'`, [id])).rowCount) throw new UserError('Идёт повторный выбор победителей');
+    const winners = await currentWinners(q, id);
+    if (!draw || !winners.length) throw new UserError('Победители ещё не выбраны');
+    const channel = (await q.query<Channel>('select * from giveaway_channels where giveaway_id = $1 order by position limit 1', [id])).rows[0];
+    if (!channel) throw new UserError('Канал не найден');
+    const parts = splitHtml(resultsText(g, winners, await getContact(q)));
+    try {
+      for (const part of parts) await api.sendMessage(channel.chat_id, part, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
+    } catch (e) {
+      const reason = e instanceof GrammyError ? 'Telegram не принял публикацию: ' + e.description : 'Telegram не подтвердил публикацию';
+      throw new UserError(reason + '. Проверьте канал перед повторной отправкой.');
+    }
+    await q.query('update giveaways set results_published_at = clock_timestamp() where id = $1', [id]);
+    await openClaims(q, draw.id, g.claim_hours);
     await q.query(`insert into jobs (kind, payload, priority, dedupe_key)
       select 'notify', jsonb_build_object('type','winner','user_id',user_id,'giveaway_id',giveaway_id,'draw_id',draw_id), 5, 'winner:'||draw_id||':'||user_id
-        from (select distinct user_id, giveaway_id, draw_id from current_winners where draw_id = $1) w on conflict (dedupe_key) do nothing`, [d]);
-    await q.query(`insert into jobs (kind, payload, priority, dedupe_key)
-      select 'notify', jsonb_build_object('type','results','user_id',p.user_id,'giveaway_id',p.giveaway_id), 50, 'results:'||$2::bigint||':'||p.user_id
-        from participants p join users u on u.id = p.user_id and not u.bot_blocked
-       where p.giveaway_id = $1 and p.confirmed_at is not null and p.moderation <> 'disqualified'
-         and not exists (select 1 from current_winners w where w.draw_id = $2 and w.user_id = p.user_id) on conflict (dedupe_key) do nothing`, [id, d]);
-    await audit(q, actor, 'results.publish', 'giveaway:' + id, { draw_id: d, chat_id: channel!.chat_id });
+        from (select distinct user_id, giveaway_id, draw_id from current_winners where draw_id = $1) w on conflict (dedupe_key) do nothing`, [draw.id]);
+    if (autoDrawId !== undefined) {
+      await q.query('update draws set auto_publish_pending = false where id=$1', [draw.id]);
+      await enqueue(q, 'admin_alert', { type: 'draw_published', giveaway_id: id }, { priority: 1 });
+    }
+    await audit(q, actor, 'results.publish', 'giveaway:' + id, { draw_id: draw.id, chat_id: channel.chat_id, automatic: autoDrawId !== undefined });
+  });
+}
+
+/** После неопределённого ответа Telegram администратор проверяет канал перед ручным повтором. */
+export async function stopAutoPublish(db: Db, drawId: number, message: string) {
+  await db.tx(async q => {
+    const row = (await q.query(`update draws set auto_publish_pending = false where id=$1 and status='completed' and auto_publish_pending returning giveaway_id`, [drawId])).rows[0];
+    if (!row) return;
+    await audit(q, null, 'results.failed', 'giveaway:' + row.giveaway_id, { draw_id: drawId, message });
+    await enqueue(q, 'admin_alert', { type: 'draw_publish_failed', giveaway_id: row.giveaway_id, message }, { priority: 1 });
   });
 }
 

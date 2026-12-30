@@ -73,6 +73,8 @@ export async function restoreBackup(db: Db, file: Buffer): Promise<{ created_at:
     }
     // очереди в копии нет, поэтому незаконченное закрываем: его можно запустить заново из панели
     await q.query(`update draws set status = 'failed', error = 'Прервано: база восстановлена из копии' where status = 'verifying'`);
+    await q.query('update draws set auto_publish_pending = false where auto_publish_pending');
+    await q.query('update giveaways set auto_results_by = null where auto_results_by is not null');
     await q.query(`update broadcasts set status = 'cancelled' where status = 'sending'`);
   });
   return { created_at: meta.created_at, counts: meta.counts };

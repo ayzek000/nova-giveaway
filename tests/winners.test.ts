@@ -5,7 +5,7 @@ import { Db } from '../src/db.js';
 import { hashEntries, pickWinners } from '../src/domain/algorithm.js';
 import { createBackup, NOT_COPIED, restoreBackup } from '../src/domain/backup.js';
 import { assignPrize, currentWinners, drawProtocol, startDraw } from '../src/domain/draw.js';
-import { getGiveaway, getPrizes, giveawayAction, publishAnnounce, publishResults } from '../src/domain/giveaways.js';
+import { getGiveaway, getPrizes, giveawayAction, publishAnnounce, publishResults, setAutoResults } from '../src/domain/giveaways.js';
 import { replaceWinner, setDelivered } from '../src/domain/prizes.js';
 import { saveContact } from '../src/domain/settings.js';
 import { getChannels } from '../src/domain/subscriptions.js';
@@ -130,6 +130,63 @@ test('две замены одновременно не дают двух поб
   expect(new Set((await currentWinners(h.db, g)).map((w) => w.user_id)).size).toBe(2);
 });
 
+test('ручное завершение не запускает автоитоги, уведомления только победителям, включая старую очередь', async () => {
+  const id = await h.giveaway();
+  for (const uid of [1, 2, 3, 4]) await h.join(uid, id);
+  await setAutoResults(h.db, id, OWNER, true);
+  await giveawayAction(h.db, OWNER, id, 'finish');
+  await h.worker.schedule();
+  expect(await h.db.rows('select * from draws')).toHaveLength(0);
+  await startDraw(h.db, id, OWNER, '');
+  await h.worker.drain();
+  expect(h.tg.to(CHANNEL)).toHaveLength(0);
+  const winners = (await currentWinners(h.db, id)).map(w => w.user_id);
+  const other = [1, 2, 3, 4].find(uid => !winners.includes(uid))!;
+  h.tg.sent.length = 0;
+  await publishResults(h.db, h.bot.api, OWNER, id);
+  expect(await h.db.rows(`select 1 from jobs where payload->>'type'='results'`)).toHaveLength(0);
+  await h.db.query("insert into jobs(kind,payload) values ('notify',$1)", [{ type: 'results', giveaway_id: id, user_id: other }]);
+  await h.worker.drain();
+  expect(h.tg.sent.map(m => m.chat).sort()).toEqual([CHANNEL, ...winners].sort());
+});
+
+test.each(['getChatMember', 'sendMessage'])('автоитоги при сбое %s останавливаются и предупреждают администратора', async method => {
+  const id = await h.giveaway();
+  await h.join(1, id);
+  await setAutoResults(h.db, id, OWNER, true);
+  h.tg.sent.length = 0;
+  h.tg.fail = (m, p) => m === method && p.chat_id === CHANNEL ? { code: 403, description: 'channel unavailable' } : undefined;
+  await h.db.query(`update giveaways set ends_at = now() - interval '1 second'`);
+  await h.worker.schedule();
+  await h.worker.drain();
+  expect(h.tg.to(CHANNEL)).toHaveLength(0);
+  expect(h.tg.to(1)).toHaveLength(0);
+  expect(h.tg.to(OWNER).some(m => m.text.includes('⚠️'))).toBe(true);
+  expect((await getGiveaway(h.db, id))!.results_published_at).toBeNull();
+  expect(await h.db.rows('select * from prize_claims')).toHaveLength(0);
+  expect(await h.db.one('select status, auto_publish_pending from draws')).toEqual({
+    status: method === 'getChatMember' ? 'failed' : 'completed', auto_publish_pending: false });
+  if (method === 'sendMessage') {
+    h.tg.fail = undefined;
+    await publishResults(h.db, h.bot.api, OWNER, id);
+    await h.worker.drain();
+    expect(h.tg.to(CHANNEL)).toHaveLength(1);
+    expect(h.tg.to(1)).toHaveLength(1);
+  }
+});
+
+test('без действующих билетов автопубликация останавливается, повторный выбор остаётся ручным', async () => {
+  const id = await h.giveaway();
+  await setAutoResults(h.db, id, OWNER, true);
+  await h.db.query(`update giveaways set ends_at = now() - interval '1 second'`);
+  await h.worker.schedule();
+  await h.worker.drain();
+  expect(h.tg.to(CHANNEL)).toHaveLength(0);
+  expect(h.tg.to(OWNER).some(m => m.text.includes('Нет участников'))).toBe(true);
+  await startDraw(h.db, id, OWNER, 'Повтор после проверки');
+  expect((await h.db.one('select auto_publish_pending from draws where draw_no = 2'))!.auto_publish_pending).toBe(false);
+});
+
 test('замена до публикации никого не уведомляет, в итогах уже новый победитель', async () => {
   const g = await finished(8, {}, false);
   const [a] = await currentWinners(h.db, g);
@@ -140,7 +197,7 @@ test('замена до публикации никого не уведомля�
   await publishResults(h.db, h.bot.api, OWNER, g); await h.worker.drain();
   expect(h.tg.last(CHANNEL).text).toContain('@user' + uid);
   expect(h.tg.last(uid).text).toContain('вы выиграли');
-  expect(h.tg.last(a.user_id).text).toMatch(/Подведены итоги[\s\S]*@nova_admin/);
+  expect(h.tg.sent.slice(n).some(m => m.chat === a.user_id)).toBe(false);
   const [, c] = await currentWinners(h.db, g);
   await replace(g, 2, c.user_id); await h.worker.drain();
   expect(h.tg.last(CHANNEL).text).toMatch(/новый победитель[\s\S]*@nova_admin/);

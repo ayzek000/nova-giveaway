@@ -6,14 +6,14 @@ import { loadTexts, t } from '../bot/templates.js';
 import { contactUrl, notification } from '../bot/texts.js';
 import { createBackup } from '../domain/backup.js';
 import { drawStep, failDraw } from '../domain/draw.js';
-import { giveawayAction, getGiveaway, isAccepting } from '../domain/giveaways.js';
+import { giveawayAction, getGiveaway, isAccepting, publishResults, stopAutoPublish } from '../domain/giveaways.js';
 import { claimJobs, enqueue, enqueueBackup, finishJob, requeueStuck, retryJob, type Job } from '../domain/jobs.js';
 import { getParticipant, nudgePending } from '../domain/participants.js';
 import { expireClaims, remindClaims } from '../domain/prizes.js';
 import { alertChannelProblem, ChannelConfigError, getChannels, refreshSubscription } from '../domain/subscriptions.js';
 import { getContact, getSettings } from '../domain/settings.js';
 import { scanFraud } from '../domain/antifraud.js';
-import type { Channel, Giveaway } from '../domain/types.js';
+import { UserError, type Channel, type Giveaway } from '../domain/types.js';
 import { displayName, esc, localTime, mapLimit, Pacer, sleep } from '../util.js';
 
 const MAX_ATTEMPTS = 6;
@@ -87,6 +87,12 @@ export class Worker {
       await finishJob(this.db, job.id, 'done');
     } catch (e: any) {
       this.lastSent.delete(job.payload.user_id); // сообщение не ушло, пауза не нужна
+      if (job.kind === 'publish_results') {
+        const message = e instanceof UserError ? e.message : 'Не удалось подтвердить публикацию. Проверьте канал и журнал ошибок.';
+        this.log.error({ job: job.id, err: e?.message }, 'ошибка публикации итогов');
+        await stopAutoPublish(this.db, job.payload.draw_id, message);
+        return void await finishJob(this.db, job.id, 'failed', message);
+      }
       if (e instanceof GrammyError) {
         const retryAfter = e.parameters.retry_after;
         if (retryAfter) { this.messages.pause(retryAfter); return void await retryJob(this.db, job.id, retryAfter, e.description, false); }
@@ -114,6 +120,11 @@ export class Worker {
   private async execute(job: Job) {
     const d = job.payload;
     switch (job.kind) {
+      case 'publish_results':
+        // Telegram мог принять пост до обрыва процесса. Не дублируем его вслепую.
+        if (job.attempts > 1) throw new UserError('Отправка была прервана. Проверьте канал перед повторной публикацией.');
+        await this.messages.wait();
+        return publishResults(this.db, this.api, d.actor, d.giveaway_id, d.draw_id);
       case 'draw_step':
         if (!(await drawStep(this.db, this.api, this.checks, d.draw_id))) await enqueue(this.db, 'draw_step', d, { priority: 5 });
         return;
@@ -126,6 +137,7 @@ export class Worker {
         return;
       }
       case 'notify': {
+        if (d.type === 'results') return; // старая очередь уведомлений для тех, кто не выиграл
         const g = await getGiveaway(this.db, d.giveaway_id);
         if (!g) return;
         const p = await getParticipant(this.db, g.id, d.user_id);
@@ -146,7 +158,7 @@ export class Worker {
           if (!data.prizes.length) return; // приз успели передать другому или победитель уже ответил
           data.deadline = data.prizes.map((x: any) => x.deadline_at).filter(Boolean).sort((a: Date, b: Date) => +a - +b)[0];
         }
-        if (winner || d.type === 'results') data.contact = await getContact(this.db);
+        if (winner) data.contact = await getContact(this.db);
         if (d.type === 'reminder' && p?.status !== 'active') return;
         return this.send(d.user_id, notification(d.type, g, data, this.cfg.TIMEZONE),
           winner ? [{ text: t('btn_here'), callback_data: 'w:' + g.id }, ...(data.contact ? [{ text: t('btn_contact'), url: contactUrl(data.contact, g) }] : [])]
@@ -196,6 +208,8 @@ export class Worker {
       : d.type === 'channel' ? `⚠️ Проблема с каналом: ${esc(d.message)}`
       : d.type === 'finished' ? `🏁 Розыгрыш ${title} завершён, начисления остановлены. Можно выбирать победителей.${link('/giveaways/' + d.giveaway_id)}`
       : d.type === 'draw_done' ? `🏆 Победители розыгрыша ${title} выбраны. Проверьте и опубликуйте итоги.${link('/giveaways/' + d.giveaway_id)}`
+      : d.type === 'draw_published' ? `✅ Итоги розыгрыша ${title} опубликованы в канале. Личные уведомления для победителей поставлены в очередь.${link('/giveaways/' + d.giveaway_id)}`
+      : d.type === 'draw_publish_failed' ? `⚠️ Автопубликация итогов ${title} остановлена. ${esc(d.message)} Победители сохранены, уведомления не отправлены.${link('/giveaways/' + d.giveaway_id)}`
       : d.type === 'draw_reply' ? `✅ Победитель розыгрыша ${title} на связи: ${await this.contact(d.user_id)}. Можно передавать приз.${link('/giveaways/' + d.giveaway_id)}`
       : d.type === 'draw_expired' ? `⏳ Розыгрыш ${title}: срок ответа вышел, победитель не ответил. Мест: ${d.places.length} (${d.places.slice(0, 20).join(', ')}${d.places.length > 20 ? '…' : ''}). Можно подождать ещё или заменить победителя.${link('/giveaways/' + d.giveaway_id)}`
       : d.type === 'backup_failed' ? `⚠️ Резервная копия не отправлена: ${esc(d.message)}`
@@ -221,7 +235,6 @@ export class Worker {
       await this.db.query(`insert into audit_log (action, target) values ('giveaway.auto_start', $1)`, ['giveaway:' + g.id]);
     for (const g of await this.db.rows(`select id from giveaways where status = 'active' and ends_at <= now() and deleted_at is null`)) {
       await giveawayAction(this.db, null, g.id, 'finish');
-      await enqueue(this.db, 'admin_alert', { type: 'finished', giveaway_id: g.id }, { priority: 1, dedupe: 'alert:finished:' + g.id });
     }
     for (const r of await this.db.rows(`select user_id, giveaway_id from participants where moderation = 'restricted' and restricted_until <= now()`))
       await this.db.query(`select moderate_participant($1,$2,'none','Срок ограничения истёк',null,null)`, [r.giveaway_id, r.user_id]);

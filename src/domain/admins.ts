@@ -1,9 +1,9 @@
-import type { Db } from '../db.js';
+import type { Db, Q } from '../db.js';
 import { randomToken, sha256 } from '../util.js';
 import { audit } from './audit.js';
 import { UserError, type Admin } from './types.js';
 
-export const getAdmin = (db: Db, id: number) => db.one<Admin>('select * from admins where user_id = $1 and active', [id]);
+export const getAdmin = async (db: Q, id: number) => (await db.query<Admin>('select * from admins where user_id = $1 and active', [id])).rows[0];
 
 /** Владельцы из OWNER_IDS всегда имеют полный доступ: так панель нельзя «потерять». */
 export async function ensureOwners(db: Db, ids: number[]) {

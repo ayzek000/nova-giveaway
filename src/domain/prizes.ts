@@ -56,10 +56,11 @@ export async function replaceWinner(db: Db, api: Api, actor: number, giveawayId:
   if (reason.length < 5) throw new UserError('Укажите причину замены');
   const stale = () => new UserError('Победители изменились. Обновите страницу и повторите');
   const state = async (q: Q) => {
-    const rows = (await q.query(`select w.*, d.draw_no, d.one_prize_per_user, c.delivered_at from current_winners w join draws d on d.id = w.draw_id
+    const rows = (await q.query(`select w.*, d.draw_no, d.one_prize_per_user, d.auto_publish_pending, c.delivered_at from current_winners w join draws d on d.id = w.draw_id
       left join prize_claims c using (draw_id, place, user_id) where w.giveaway_id = $1 order by w.place`, [giveawayId])).rows;
     const cur = rows.find((w) => w.place === place);
     if (!cur || cur.user_id !== oldUserId) throw stale();
+    if (cur.auto_publish_pending) throw new UserError('Дождитесь публикации итогов');
     if (cur.delivered_at) throw new UserError('Приз уже отмечен выданным. Сначала снимите отметку');
     if ((await q.query(`select 1 from draws where giveaway_id = $1 and status = 'verifying'`, [giveawayId])).rowCount) throw new UserError('Идёт повторный выбор победителей');
     const past = (await q.query('select id, old_user_id from winner_replacements where draw_id = $1 order by id', [cur.draw_id])).rows;

@@ -5,6 +5,7 @@ export type PrizeAssignments = Assignment | [Assignment, Assignment] | null;
 export const assignmentList = (value?: PrizeAssignments): Assignment[] =>
   Array.isArray(value) ? [...value].sort((a, b) => a.place - b.place) : value ? [value] : [];
 export interface Giveaway {
+  auto_results_by: number | null;
   assignment?: PrizeAssignments;
   id: number; title: string; description: string; rules: string; banner: string | null;
   starts_at: Date; ends_at: Date; status: GiveawayStatus; is_paused: boolean;

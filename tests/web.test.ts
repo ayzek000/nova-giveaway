@@ -87,6 +87,43 @@ test('в панели можно независимо добавить, изме
   expect(await saved()).toBeNull();
 });
 
+test('автопубликация включается для одного розыгрыша, в срок получают только канал, победители и админ', async () => {
+  const id = await h.giveaway({ title: '🎄 NOVA NEW YEAR GIVEAWAY 🎅' });
+  const owner = await signIn(OWNER), url = '/giveaways/' + id;
+  const page = async () => (await app.inject({ url, cookies: owner.cookies })).body;
+  expect(await page()).toContain('Включить автопубликацию');
+  for (const uid of [1, 2, 3, 4, 5]) await h.join(uid, id);
+  await owner.post(url + '/auto-results', { enabled: '1' });
+  expect(await page()).toContain('Выключить автопубликацию');
+  await owner.post(url + '/auto-results', { enabled: '0' });
+  expect(await page()).toContain('Включить автопубликацию');
+  await owner.post(url + '/auto-results', { enabled: '1' });
+  await h.worker.schedule('2026-12-30 02:00');
+  expect(await h.db.rows('select * from draws')).toHaveLength(0);
+  h.tg.members.delete(5);
+  h.tg.sent.length = 0;
+  await h.db.query(`update giveaways set ends_at = now() - interval '1 second'`);
+  await Promise.all([h.worker.schedule(), h.worker.schedule()]);
+  expect(await page()).toContain('После проверки бот сам опубликует итоги');
+  await h.worker.drain();
+  await h.worker.schedule();
+  await h.worker.drain();
+  expect(await h.db.rows('select id from draws')).toHaveLength(1);
+  const ids = (await h.db.rows('select user_id from current_winners')).map(w => w.user_id);
+  expect(ids).toHaveLength(2);
+  expect(ids).not.toContain(5);
+  expect(h.tg.to(-1001234567890)).toHaveLength(1);
+  expect(h.tg.last(-1001234567890).text).toContain('НОВОГОДНИЙ РОЗЫГРЫШ');
+  expect(h.tg.sent.filter(m => m.chat > 0 && m.chat !== OWNER).map(m => m.chat).sort()).toEqual(ids.sort());
+  for (const uid of ids) {
+    expect(h.tg.last(uid).text).toContain('вы выиграли');
+    expect(h.tg.last(uid).kb.inline_keyboard[0][0].callback_data).toBe('w:' + id);
+  }
+  expect(h.tg.sent.filter(m => m.chat !== OWNER).some(m => /организатор/i.test(m.text))).toBe(false);
+  expect(h.tg.to(OWNER).some(m => m.text.includes('опубликованы в канале'))).toBe(true);
+  expect(await page()).toContain('Итоги опубликованы');
+});
+
 test('CSRF и права администратора', async () => {
   const g = await h.giveaway();
   await h.join(1, g);
@@ -96,7 +133,7 @@ test('CSRF и права администратора', async () => {
   expect((await m.post(`/giveaways/${g}/action`, { action: 'pause' })).statusCode).toBe(403);
   for (const u of ['/admins', '/audit', '/settings', '/broadcasts', '/giveaways/new']) expect((await app.inject({ url: u, cookies: m.cookies })).statusCode, u).toBe(403);
   expect((await m.post('/admins', { user_id: '901', name: 'x', role: 'owner', active: 'on' })).statusCode).toBe(403);
-  for (const u of [`/giveaways/${g}/assignment`, `/giveaways/${g}/announce`, `/giveaways/${g}/ads`, `/giveaways/${g}/ads/delete`, `/giveaways/${g}/winner/replace`, `/giveaways/${g}/winner/delivered`, '/settings/backup']) expect((await m.post(u, { seen: '0' })).statusCode, u).toBe(403);
+  for (const u of [`/giveaways/${g}/auto-results`, `/giveaways/${g}/assignment`, `/giveaways/${g}/announce`, `/giveaways/${g}/ads`, `/giveaways/${g}/ads/delete`, `/giveaways/${g}/winner/replace`, `/giveaways/${g}/winner/delivered`, '/settings/backup']) expect((await m.post(u, { seen: '0' })).statusCode, u).toBe(403);
   await m.post('/users/1/moderate', { giveaway_id: String(g), moderation: 'disqualified', reason: 'накрутка' });
   expect((await h.p(g, 1)).status).toBe('disqualified');
   await saveAdmin(h.db, OWNER, [OWNER], { user_id: 901, name: 'Мод', role: 'admin', permissions: [], active: false });
@@ -140,7 +177,7 @@ test('полный цикл розыгрыша через панель', async (
   await s.post(url + '/draw', { confirm: 'yes' });
   await h.worker.drain();
   const n = h.tg.to(-1001234567890).length, users = h.tg.to(1).length + h.tg.to(2).length;
-  expect(await page()).toMatch(/Предпросмотр итогов[\s\S]*Поздравляем победителей[\s\S]*Отправить участникам/);
+  expect(await page()).toMatch(/Предпросмотр итогов[\s\S]*Поздравляем победителей[\s\S]*Опубликовать итоги/);
   expect(await page()).not.toContain('Подарок за активность'); // нет подтверждённых приглашений
   await s.post(url + '/publish', { sample: '1' });
   await h.worker.drain();

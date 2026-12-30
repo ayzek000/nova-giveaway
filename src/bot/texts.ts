@@ -126,10 +126,10 @@ const wonList = (prizes: { place: number; title: string }[]) => prizes.map((p) =
 export const respondedText = (g: Giveaway, prizes: { place: number; title: string }[], contact: string | null) =>
   t('responded', { название: esc(g.title), выигрыш: wonList(prizes), мошенники: scam(contact) });
 
-const NOTES = ['confirmed', 'referral_confirmed', 'referral_rejected', 'referral_revoked', 'unsubscribed', 'reminder', 'winner', 'winner_reminder', 'nudge', 'prize_reassigned', 'results', 'disqualified', 'restricted', 'restored'];
+const NOTES = ['confirmed', 'referral_confirmed', 'referral_rejected', 'referral_revoked', 'unsubscribed', 'reminder', 'winner', 'winner_reminder', 'nudge', 'prize_reassigned', 'disqualified', 'restricted', 'restored'];
 export function notification(type: string, g: Giveaway, d: any, tz: string): string {
   if (!NOTES.includes(type)) throw new Error('неизвестный тип уведомления: ' + type);
-  const key = type === 'results' ? 'results_notice' : type === 'winner' && !d.deadline ? 'winner_nolimit' : type.startsWith('referral_') && d.count > 1 ? type + '_many' : type;
+  const key = type === 'winner' && !d.deadline ? 'winner_nolimit' : type.startsWith('referral_') && d.count > 1 ? type + '_many' : type;
   return t(key, { ...base(g, tz), число: String(d.tickets ?? 0), билеты: tickets(d.tickets ?? 0), друг: esc(d.invitee), сколько: String(d.count ?? 1),
     начислено: d.amount ? tickets(d.amount) : '', бонус_сейчас: d.bonus > 0 ? tickets(d.bonus) : '', минус_бонус: d.bonus < 0 ? tickets(-d.bonus) : '',
     выигрыш: d.prizes ? wonList(d.prizes) : '', срок: d.deadline ? fmtDate(d.deadline, tz) : '', мошенники: scam(d.contact ?? null), приз: esc(d.prize),
